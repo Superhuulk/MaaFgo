@@ -474,8 +474,13 @@ class SkillServantSelector:
             min_score_margin=config.min_score_margin,
             mask_fn=portrait_mask,
         )
-        # Real CN skill detail page shows standing saint graph where face matches ~0.60x.
-        if (not result.candidates) and face_files and abs(active_scale - DETAIL_STANDING_FACE_SCALE) > 0.05:
+        # Real CN skill detail page shows standing saint graph where face matches ~0.60x
+        # (whereas list-scale templates may only yield a weak plain hit ~0.60).
+        if (
+            result.best_score < config.masked_threshold
+            and face_files
+            and abs(active_scale - DETAIL_STANDING_FACE_SCALE) > 0.05
+        ):
             detail_tpls, _ = load_scaled_portraits(
                 face_files,
                 self._face_dir,
@@ -484,7 +489,7 @@ class SkillServantSelector:
                 self.sy * DETAIL_STANDING_FACE_SCALE,
             )
             if detail_tpls:
-                result = find_portrait_candidates(
+                detail_res = find_portrait_candidates(
                     detail_img,
                     detail_tpls,
                     roi=config.detail_portrait_roi,
@@ -496,7 +501,8 @@ class SkillServantSelector:
                     min_score_margin=config.min_score_margin,
                     mask_fn=portrait_mask,
                 )
-                if result.candidates:
+                if detail_res.candidates and detail_res.best_score > result.best_score:
+                    result = detail_res
                     active_scale = DETAIL_STANDING_FACE_SCALE
                     active_templates = detail_tpls
         self._recognition_ms += (time.perf_counter() - t0) * 1000.0
@@ -520,8 +526,15 @@ class SkillServantSelector:
             )
         else:
             competitor_templates = get_competitors()
+        # Detail page displays a single servant card; when the top hit is a strong masked
+        # face match, disambiguate that single face rather than secondary plain-pass texture hits.
+        detail_cands = (
+            result.candidates[:1]
+            if result.candidates[0].masked and result.candidates[0].score >= config.masked_threshold
+            else result.candidates
+        )
         kept, peer_ambiguous, peer_reason = self._disambiguate_candidates(
-            detail_img, result.candidates, same_name_peers, competitor_templates, config,
+            detail_img, detail_cands, same_name_peers, competitor_templates, config,
             mask_fn=portrait_mask, scale=active_scale,
         )
         if peer_ambiguous or len(kept) != 1:
@@ -1172,39 +1185,58 @@ class SkillServantSelector:
                 report.reason = "任务已取消" if self._stopping() else "返回唯一候选所在页失败，未执行选人操作"
                 return self._finish(report, started_at)
 
-            confirm_frame = self._shot()
-            if confirm_frame is None or self._stopping():
-                report.status = "stopped" if self._stopping() else "error"
-                report.reason = "任务已取消" if self._stopping() else "操作前复核截图失败"
-                return self._finish(report, started_at)
-            is_list = self._is_skill_list(confirm_frame)
-            if self._stopping():
-                report.status, report.reason = "stopped", "任务已取消"
-                return self._finish(report, started_at)
-            if not is_list:
-                report.status = "wrong_page"
-                report.reason = "操作前复核发现页面变化或遮挡，未执行选人操作"
-                return self._finish(report, started_at)
-            t_recheck = time.perf_counter()
-            recheck = find_portrait_candidates(
-                confirm_frame,
-                templates,
-                roi=config.list_roi,
-                sx=self.sx,
-                sy=self.sy,
-                plain_threshold=config.plain_threshold,
-                masked_threshold=config.masked_threshold,
-                cluster_radius_px=cluster_radius,
-                min_score_margin=config.min_score_margin,
-                mask_fn=skill_portrait_mask,
-            )
-            self._recognition_ms += (time.perf_counter() - t_recheck) * 1000.0
-            if recheck.candidates and confusable_peers:
-                recheck_kept, recheck_peer_ambiguous, recheck_peer_reason = self._disambiguate_candidates(
-                    confirm_frame, recheck.candidates, confusable_peers, get_competitors(), config
+            scrolled_back = last_hit_scroll_depth != scroll_depth
+            max_relocate_swipes = 2 if scrolled_back else 0
+            confirm_frame = None
+            recheck = None
+            recheck_kept = []
+            recheck_peer_ambiguous = False
+            recheck_peer_reason = ""
+            for adjust_idx in range(max_relocate_swipes + 1):
+                if adjust_idx > 0:
+                    if not self._run_step(
+                        "技能选人-列表下滑", "技能选人-列表下滑执行",
+                        reset=("技能选人-列表下滑执行",),
+                    ):
+                        report.status = "stopped" if self._stopping() else "error"
+                        report.reason = "任务已取消" if self._stopping() else "操作前微调翻页失败，未执行选人操作"
+                        return self._finish(report, started_at)
+                    report.swipes += 1
+                confirm_frame = self._shot()
+                if confirm_frame is None or self._stopping():
+                    report.status = "stopped" if self._stopping() else "error"
+                    report.reason = "任务已取消" if self._stopping() else "操作前复核截图失败"
+                    return self._finish(report, started_at)
+                is_list = self._is_skill_list(confirm_frame)
+                if self._stopping():
+                    report.status, report.reason = "stopped", "任务已取消"
+                    return self._finish(report, started_at)
+                if not is_list:
+                    report.status = "wrong_page"
+                    report.reason = "操作前复核发现页面变化或遮挡，未执行选人操作"
+                    return self._finish(report, started_at)
+                t_recheck = time.perf_counter()
+                recheck = find_portrait_candidates(
+                    confirm_frame,
+                    templates,
+                    roi=config.list_roi,
+                    sx=self.sx,
+                    sy=self.sy,
+                    plain_threshold=config.plain_threshold,
+                    masked_threshold=config.masked_threshold,
+                    cluster_radius_px=cluster_radius,
+                    min_score_margin=config.min_score_margin,
+                    mask_fn=skill_portrait_mask,
                 )
-            else:
-                recheck_kept, recheck_peer_ambiguous, recheck_peer_reason = list(recheck.candidates), False, ""
+                self._recognition_ms += (time.perf_counter() - t_recheck) * 1000.0
+                if recheck.candidates and confusable_peers:
+                    recheck_kept, recheck_peer_ambiguous, recheck_peer_reason = self._disambiguate_candidates(
+                        confirm_frame, recheck.candidates, confusable_peers, get_competitors(), config
+                    )
+                else:
+                    recheck_kept, recheck_peer_ambiguous, recheck_peer_reason = list(recheck.candidates), False, ""
+                if recheck_peer_ambiguous or recheck.ambiguous_similarity or len(recheck_kept) > 0:
+                    break
             if recheck_peer_ambiguous or len(recheck_kept) != 1 or recheck.ambiguous_similarity:
                 report.status = "ambiguous"
                 report.reason = recheck_peer_reason or "操作前未能唯一复核目标位置，已取消操作"
@@ -1216,7 +1248,7 @@ class SkillServantSelector:
                 confirm_frame,
                 target,
                 templates,
-                scrolled=(last_hit_scroll_depth != scroll_depth),
+                scrolled=scrolled_back,
             )
             if not same_copy:
                 report.status = "ambiguous"

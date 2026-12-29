@@ -629,6 +629,45 @@ class SkillSelectActionTests(unittest.TestCase):
         )
         self.assertTrue(ok, reason)
 
+    def test_review4_p1b_scan_merge_rejects_card_swap_on_stationary_and_adjacent(self):
+        base_dir = str(ROOT / "assets/resource/base/image/servant_face")
+        cn_dir = str(ROOT / "assets/resource/cn/image/servant_face")
+        catalog = si.load_servant_catalog()
+        a = si.read_tpl(si.resolve_face_path("f_2006000.png", cn_dir, base_dir))
+        b = si.read_tpl(si.resolve_face_path("f_2006001.png", cn_dir, base_dir))
+
+        for mode in ("adjacent", "stationary"):
+            for changed in (False, True):
+                for selected in (False, True):
+                    with self.subTest(mode=mode, changed=changed, selected=selected):
+                        first = _make_list_page([(100, 480, a)], bg_shift=240)
+                        empty = _make_list_page([], bg_shift=280)
+                        if mode == "adjacent":
+                            second = _make_list_page([(100, 240, b if changed else a)], bg_shift=480)
+                            frames = [first, first, second, empty, empty, empty, empty, second, second]
+                        else:
+                            second = _make_list_page([(100, 480, b if changed else a)], bg_shift=240)
+                            frames = [first, first, second, second, second, second, second]
+                        end = len(frames) - 1
+                        already = set(range(1, end)) if selected else set()
+                        selector, state, _ = self._make_selector(
+                            frames, detail_frames={end}, already_selected_at=already
+                        )
+                        selector._catalog = catalog
+                        selector._face_dir = cn_dir
+                        selector._face_base_dir = base_dir
+                        with patch("skill_select_action.time.sleep"):
+                            report = selector.run_selection({"servant_id": "200600"})
+                        if changed:
+                            self.assertFalse(report.succeeded, report.reason)
+                            self.assertFalse(report.identity_verified)
+                            self.assertEqual(state["clicks"], [])
+                        else:
+                            self.assertTrue(report.succeeded, report.reason)
+                            self.assertTrue(report.identity_verified)
+                            self.assertEqual(report.status, "already_selected" if selected else "selected")
+                            self.assertEqual(len(state["clicks"]), 1)
+
 
 if __name__ == "__main__":
     unittest.main()

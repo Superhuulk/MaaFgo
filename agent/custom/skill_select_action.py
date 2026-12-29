@@ -953,11 +953,10 @@ class SkillServantSelector:
                             )
                             return self._finish(report, started_at)
                         elif tracker.stable > 0 and last_hit_scroll_depth == scroll_depth:
-                            same_slot = (
-                                abs(cand.x - last_hit_rec.x) <= max(12, self._px(24))
-                                and abs(cand.y - last_hit_rec.y) <= max(12, self._py(28))
+                            same_copy, continuity_reason = self._verify_same_card_continuity(
+                                last_hit_image, last_hit_rec, frame, cand, templates, scrolled=False
                             )
-                            if same_slot:
+                            if same_copy:
                                 last_hit_rec = rec
                                 last_hit_image = frame
                                 last_hit_frame_idx = page_index
@@ -965,18 +964,27 @@ class SkillServantSelector:
                             else:
                                 report.candidates_seen.append(rec)
                                 report.status = "ambiguous"
-                                report.reason = f"第 {scroll_depth + 1} 页静止画面中候选位置发生异常变化，已拒绝选择"
+                                report.reason = continuity_reason
                                 return self._finish(report, started_at)
                         elif (
                             last_hit_scroll_depth is not None
                             and scroll_depth == last_hit_scroll_depth + 1
                             and self._same_card_after_scroll(last_hit_image, frame, last_hit_rec, cand, config)
                         ):
-                            last_hit_rec = rec
-                            last_hit_image = frame
-                            last_hit_scroll_depth = scroll_depth
-                            last_hit_frame_idx = page_index
-                            unique_is_current = unique_is_current or is_current
+                            same_copy, continuity_reason = self._verify_same_card_continuity(
+                                last_hit_image, last_hit_rec, frame, cand, templates, scrolled=True
+                            )
+                            if same_copy:
+                                last_hit_rec = rec
+                                last_hit_image = frame
+                                last_hit_scroll_depth = scroll_depth
+                                last_hit_frame_idx = page_index
+                                unique_is_current = unique_is_current or is_current
+                            else:
+                                report.candidates_seen.append(rec)
+                                report.status = "ambiguous"
+                                report.reason = continuity_reason
+                                return self._finish(report, started_at)
                         else:
                             report.candidates_seen.append(rec)
                             report.status = "ambiguous"

@@ -341,6 +341,45 @@ class SkillSelectPipelineTests(unittest.TestCase):
             finally:
                 tasker.post_stop().wait()
 
+    def test_live_cli_callback_lifetime_and_business_status_separation(self):
+        import gc
+        tools_dir = str(ROOT / "tools")
+        if tools_dir not in sys.path:
+            sys.path.insert(0, tools_dir)
+        import verify_f1_live as cli
+
+        resource = cli._load_fork_cn_resource()
+        controller = MemoryController()
+        self.assertTrue(controller.post_connection().wait().succeeded)
+        tasker = Tasker()
+        self.assertTrue(tasker.bind(resource, controller))
+        orig_post = tasker.post_task
+
+        def post_after_gc(*args, **kwargs):
+            gc.collect()
+            return orig_post(*args, **kwargs)
+
+        tasker.post_task = post_after_gc
+        try:
+            probe = cli._probe_screen(tasker, resource, controller, "200600", None)
+            self.assertTrue(probe["business_succeeded"])
+            self.assertEqual(set(probe["nodes"]), set(cli.PROBE_NODES))
+            self.assertEqual(controller.inputs, [])
+
+            run_out = cli._run_live_selection(tasker, resource, {
+                "servant_id": "200600",
+                "entry_timeout_s": 0.1,
+                "apply_filter": False,
+                "reset_to_top": True,
+                "verify_cross_page_duplicates": True,
+                "max_pages": 4,
+            })
+            self.assertFalse(run_out["business_succeeded"])
+            self.assertEqual(run_out["report"]["status"], "wrong_page")
+            self.assertEqual(controller.inputs, [])
+        finally:
+            tasker.post_stop().wait()
+
 
 if __name__ == "__main__":
     unittest.main()

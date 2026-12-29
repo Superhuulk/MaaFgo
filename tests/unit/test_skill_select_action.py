@@ -465,12 +465,18 @@ class SkillSelectActionTests(unittest.TestCase):
         self.assertEqual(report2.status, "ambiguous")
         self.assertEqual(state2["clicks"], [])
 
-        # Disabling cross-page verification is forbidden and cannot obtain verified status.
+        # Disabling cross-page verification or reset_to_top is forbidden.
         selector3, state3, _ = self._make_selector([one, one, one, two], detail_frames={2})
         report3 = selector3.run_selection({"servant_id": "2300100", "verify_cross_page_duplicates": False})
         self.assertEqual(report3.status, "invalid_target")
         self.assertFalse(report3.identity_verified)
         self.assertEqual(state3["clicks"], [])
+
+        selector4, state4, _ = self._make_selector([one, one, one], detail_frames={2})
+        report4 = selector4.run_selection({"servant_id": "2300100", "reset_to_top": False})
+        self.assertEqual(report4.status, "invalid_target")
+        self.assertFalse(report4.identity_verified)
+        self.assertEqual(state4["clicks"], [])
 
     def test_review2_p1a_detail_same_name_mismatch_and_visual_lookalikes(self):
         base_dir = str(ROOT / "assets/resource/base/image/servant_face")

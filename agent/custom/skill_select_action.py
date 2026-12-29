@@ -54,6 +54,7 @@ ALLOWED_NODE_NAMES = frozenset({
 })
 
 LIST_READY_NODE = "技能选人-选人列表就绪"
+LIST_TOP_NODE = "技能选人-列表在顶部"
 DETAIL_READY_NODE = "技能选人-详情页就绪"
 SERVANT_COUNT_NODE = "技能选人-持有从者标志"
 WRONG_PAGE_NODE = "技能选人-误入其他页标志"
@@ -165,13 +166,16 @@ def parse_skill_select_config(attach, *, list_roi=None, detail_portrait_roi=None
     d_roi_tuple = tuple(int(v) for v in d_roi)
     if d_roi_tuple[2] <= 0 or d_roi_tuple[3] <= 0:
         raise ValueError(f"detail_portrait_roi 宽高必须大于 0，当前为 {d_roi_tuple!r}")
+    reset_to_top = _parse_bool(attach.get("reset_to_top"), True)
+    if not reset_to_top:
+        raise ValueError("F1 禁止跳过列表回顶（reset_to_top 必须为 true，以确保全列表唯一性核验）")
     verify_cross_page = _parse_bool(attach.get("verify_cross_page_duplicates"), True)
     if not verify_cross_page:
         raise ValueError("F1 禁止关闭跨页多副本核验（verify_cross_page_duplicates 必须为 true）")
     return SkillSelectConfig(
         servant_id=sid,
         apply_filter=_parse_bool(attach.get("apply_filter"), False),
-        reset_to_top=_parse_bool(attach.get("reset_to_top"), True),
+        reset_to_top=True,
         verify_cross_page_duplicates=True,
         max_pages=max_pages,
         entry_timeout_s=float(attach.get("entry_timeout_s", DEFAULT_ENTRY_TIMEOUT_S)),
@@ -774,7 +778,7 @@ class SkillServantSelector:
                     return self._finish(report, started_at)
                 image = None
 
-            # 3. Optional list reset to top before scanning.
+            # 3. Reset list to top and verify top-of-list guard when calibrated/enabled.
             if config.reset_to_top:
                 if not self._run_step("技能选人-列表回顶", "技能选人-列表回顶完成",
                                       reset=("技能选人-列表回顶执行",)):
@@ -782,6 +786,18 @@ class SkillServantSelector:
                     report.reason = "任务已取消" if self._stopping() else "未能将技能选人列表复位到顶部，已停止"
                     return self._finish(report, started_at)
                 image = None
+                top_node = self._context.get_node_data(LIST_TOP_NODE) or {}
+                if top_node and top_node.get("enabled", True) is True:
+                    top_img = self._shot()
+                    if top_img is None or self._stopping():
+                        report.status = "stopped" if self._stopping() else "error"
+                        report.reason = "任务已取消" if self._stopping() else "回顶核验截图失败"
+                        return self._finish(report, started_at)
+                    if not self._reco(LIST_TOP_NODE, top_img):
+                        report.status = "ambiguous"
+                        report.reason = "回顶后未能确认列表位于顶部，无法排除上方存在多副本，已停止（请手动回到顶部或手选）"
+                        return self._finish(report, started_at)
+                    image = top_img
 
             # 4. Load ONLY target servant's uniquely owned face templates.
             # Competitor templates (small same-name / alias / precomputed lookalike set)

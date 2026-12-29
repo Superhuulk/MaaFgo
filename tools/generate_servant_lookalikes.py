@@ -31,6 +31,15 @@ COARSE_PLAIN_FLOOR = 0.46
 COARSE_MASKED_FLOOR = 0.62
 
 
+def _per_channel_unit_vector(pixels_n3: np.ndarray) -> np.ndarray:
+    """Compute a per-channel zero-mean unit vector matching OpenCV TM_CCOEFF_NORMED."""
+    centered = pixels_n3.astype(np.float32)
+    centered = centered - centered.mean(axis=0, keepdims=True)
+    flat = centered.reshape(-1)
+    norm = float(np.linalg.norm(flat))
+    return flat / norm if norm > 0 else flat
+
+
 def build(root: Path = ROOT) -> dict:
     base_dir = str(root / "assets/resource/base/image/servant_face")
     cn_dir = str(root / "assets/resource/cn/image/servant_face")
@@ -52,17 +61,10 @@ def build(root: Path = ROOT) -> dict:
         for _name, img in tpls:
             if img.shape != (158, 158, 3):
                 continue
-            small = cv2.resize(img, (32, 32), interpolation=cv2.INTER_AREA).astype(np.float32)
-            pv = small.reshape(-1)
-            pv = pv - pv.mean()
-            pn = float(np.linalg.norm(pv))
-            if pn > 0:
-                pv = pv / pn
-            mv = small.reshape(-1, 3)[mask32].reshape(-1)
-            mv = mv - mv.mean()
-            mn = float(np.linalg.norm(mv))
-            if mn > 0:
-                mv = mv / mn
+            small = cv2.resize(img, (32, 32), interpolation=cv2.INTER_AREA)
+            small_n3 = small.reshape(-1, 3)
+            pv = _per_channel_unit_vector(small_n3)
+            mv = _per_channel_unit_vector(small_n3[mask32])
             sids.append(sid)
             imgs.append(img)
             p32.append(pv)
@@ -83,18 +85,12 @@ def build(root: Path = ROOT) -> dict:
 
     def vec_p(k: int) -> np.ndarray:
         if k not in exact_p:
-            v = imgs[k].astype(np.float32).reshape(-1)
-            v -= v.mean()
-            v /= float(np.linalg.norm(v)) or 1.0
-            exact_p[k] = v
+            exact_p[k] = _per_channel_unit_vector(imgs[k].reshape(-1, 3))
         return exact_p[k]
 
     def vec_m(k: int) -> np.ndarray:
         if k not in exact_m:
-            v = imgs[k].astype(np.float32).reshape(-1, 3)[mask_bool].reshape(-1)
-            v -= v.mean()
-            v /= float(np.linalg.norm(v)) or 1.0
-            exact_m[k] = v
+            exact_m[k] = _per_channel_unit_vector(imgs[k].reshape(-1, 3)[mask_bool])
         return exact_m[k]
 
     peers: dict[str, set[str]] = collections.defaultdict(set)

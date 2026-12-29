@@ -32,6 +32,7 @@ from servant_identity import (
     load_scaled_portraits,
     load_servant_catalog,
     norm_img,
+    portrait_mask,
     resolve_resource_subdir,
     resolve_servant,
     score_templates_near_point,
@@ -571,6 +572,88 @@ class SkillServantSelector:
         dy_ok = abs((curr_cand.y + dy) - prev_rec.y) <= max(12, self._py(28))
         return dx_ok and dy_ok
 
+    def _verify_same_card_continuity(
+        self, last_hit_image, last_hit_rec, confirm_frame, target, templates, *, scrolled
+    ):
+        """Verify confirm_frame's candidate is still the same physical copy seen in last_hit_rec.
+
+        Enforces:
+        1. Horizontal column invariant (vertical scrolling never changes column x).
+        2. Vertical slot invariant when no scrollback occurred; allows vertical drift after scrollback.
+        3. Appearance continuity via both canonical template equivalence (allowing pixel-identical
+           templates without blindly equating different ascension stages) and direct masked
+           card-patch correlation against last_hit_image.
+        """
+        dx_tol = max(12, self._px(24))
+        dy_tol = max(12, self._py(28))
+        if abs(target.x - last_hit_rec.x) > dx_tol:
+            return False, (
+                f"操作前复核发现候选换列 ({last_hit_rec.x},{last_hit_rec.y}) → "
+                f"({target.x},{target.y})，无法确认同一副本，已取消操作"
+            )
+        if not scrolled and abs(target.y - last_hit_rec.y) > dy_tol:
+            return False, (
+                f"未翻页情况下候选纵向位置突变 ({last_hit_rec.x},{last_hit_rec.y}) → "
+                f"({target.x},{target.y})，已取消操作"
+            )
+
+        # If the winning deduplicated template changed, verify whether the original template
+        # matches the confirm card equally well (pixel-equivalent / tie) or strictly worse
+        # (different ascension/costume copy).
+        if target.template != last_hit_rec.template:
+            tpl_map = {name: img for name, img in templates}
+            orig_tpl = tpl_map.get(last_hit_rec.template)
+            new_tpl = tpl_map.get(target.template)
+            if orig_tpl is None or new_tpl is None:
+                return False, "操作前复核模板无法对应原候选，已取消操作"
+            t0 = time.perf_counter()
+            orig_score, _, _ = score_templates_near_point(
+                confirm_frame, [(last_hit_rec.template, orig_tpl)], target.x, target.y,
+                sx=self.sx, sy=self.sy,
+            )
+            new_score, _, _ = score_templates_near_point(
+                confirm_frame, [(target.template, new_tpl)], target.x, target.y,
+                sx=self.sx, sy=self.sy,
+            )
+            self._recognition_ms += (time.perf_counter() - t0) * 1000.0
+            if new_score - orig_score > 0.005:
+                return False, (
+                    f"操作前复核发现候选外观变化 ({last_hit_rec.template}={orig_score:.4f} vs "
+                    f"{target.template}={new_score:.4f})，疑似不同再临/灵衣副本，已取消操作"
+                )
+
+        # Direct masked card-patch comparison between last_hit_image and confirm_frame.
+        if last_hit_image is not None and confirm_frame is not None:
+            half_w = max(20, self._px(79))
+            half_h = max(20, self._py(79))
+            lh, lw = last_hit_image.shape[:2]
+            ch, cw = confirm_frame.shape[:2]
+            lx0, ly0 = max(0, last_hit_rec.x - half_w), max(0, last_hit_rec.y - half_h)
+            lx1, ly1 = min(lw, last_hit_rec.x + half_w), min(lh, last_hit_rec.y + half_h)
+            patch = last_hit_image[ly0:ly1, lx0:lx1]
+            ph, pw = patch.shape[:2]
+            pad_x = max(8, self._px(16))
+            pad_y = max(8, self._py(16))
+            cx0 = max(0, target.x - (last_hit_rec.x - lx0) - pad_x)
+            cy0 = max(0, target.y - (last_hit_rec.y - ly0) - pad_y)
+            cx1 = min(cw, cx0 + pw + 2 * pad_x)
+            cy1 = min(ch, cy0 + ph + 2 * pad_y)
+            region = confirm_frame[cy0:cy1, cx0:cx1]
+            if ph >= 32 and pw >= 32 and region.shape[0] >= ph and region.shape[1] >= pw:
+                t0 = time.perf_counter()
+                if ph == pw:
+                    res = cv2.matchTemplate(region, patch, cv2.TM_CCOEFF_NORMED, mask=portrait_mask(pw, ph))
+                    res[~np.isfinite(res)] = -1.0
+                else:
+                    res = cv2.matchTemplate(region, patch, cv2.TM_CCOEFF_NORMED)
+                _, patch_score, _, _ = cv2.minMaxLoc(res)
+                self._recognition_ms += (time.perf_counter() - t0) * 1000.0
+                if float(patch_score) < 0.90:
+                    return False, (
+                        f"操作前复核卡面视觉连续性不足 (score={patch_score:.4f} < 0.90)，已取消操作"
+                    )
+        return True, ""
+
     def _scroll_to_page(self, target_page, last_page, config, report):
         """Navigate back to target_page after scanning forward to check duplicates."""
         if last_page == target_page:
@@ -977,18 +1060,18 @@ class SkillServantSelector:
                 report.reason = recheck_peer_reason or "操作前未能唯一复核目标位置，已取消操作"
                 return self._finish(report, started_at)
             target = recheck_kept[0]
-            if last_hit_scroll_depth == scroll_depth:
-                same_slot = (
-                    abs(target.x - last_hit_rec.x) <= max(12, self._px(24))
-                    and abs(target.y - last_hit_rec.y) <= max(12, self._py(28))
-                )
-                if not same_slot:
-                    report.status = "ambiguous"
-                    report.reason = (
-                        f"未翻页情况下候选位置发生突变 ({last_hit_rec.x},{last_hit_rec.y}) → "
-                        f"({target.x},{target.y})，已取消操作"
-                    )
-                    return self._finish(report, started_at)
+            same_copy, continuity_reason = self._verify_same_card_continuity(
+                last_hit_image,
+                last_hit_rec,
+                confirm_frame,
+                target,
+                templates,
+                scrolled=(last_hit_scroll_depth != scroll_depth),
+            )
+            if not same_copy:
+                report.status = "ambiguous"
+                report.reason = continuity_reason
+                return self._finish(report, started_at)
             target_is_current = self._is_already_selected(confirm_frame, target)
             if unique_is_current and not target_is_current:
                 report.status = "ambiguous"

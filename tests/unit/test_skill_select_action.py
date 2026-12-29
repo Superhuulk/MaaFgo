@@ -548,6 +548,87 @@ class SkillSelectActionTests(unittest.TestCase):
         self.assertFalse(report3.succeeded)
         self.assertEqual(state3["clicks"], [])
 
+    def test_review3_p1a_lookalike_generator_matches_opencv_per_channel_math(self):
+        tools_dir = str(ROOT / "tools")
+        if tools_dir not in sys.path:
+            sys.path.insert(0, tools_dir)
+        import generate_servant_lookalikes as gsl
+
+        base_dir = str(ROOT / "assets/resource/base/image/servant_face")
+        cn_dir = str(ROOT / "assets/resource/cn/image/servant_face")
+        lookalikes = si.load_servant_lookalikes()
+        mask158 = si.portrait_mask(158, 158)
+        mask_bool = (mask158 > 0).reshape(-1)
+
+        for sid_a, sid_b, file_a, file_b in (
+            ("403700", "2500100", "f_4037002.png", "f_25001000.png"),
+            ("700300", "700200", "f_7003002.png", "f_7002000.png"),
+            ("200300", "205400", "f_2003001.png", "f_2054003.png"),
+        ):
+            with self.subTest(pair=(sid_a, sid_b)):
+                img_a = si.read_tpl(si.resolve_face_path(file_a, cn_dir, base_dir))
+                img_b = si.read_tpl(si.resolve_face_path(file_b, cn_dir, base_dir))
+                # Differential check: generator per-channel unit vector vs OpenCV TM_CCOEFF_NORMED.
+                gen_plain = float(np.dot(
+                    gsl._per_channel_unit_vector(img_a.reshape(-1, 3)),
+                    gsl._per_channel_unit_vector(img_b.reshape(-1, 3)),
+                ))
+                cv_plain = float(cv2.matchTemplate(img_a, img_b, cv2.TM_CCOEFF_NORMED)[0, 0])
+                self.assertAlmostEqual(gen_plain, cv_plain, places=4)
+
+                gen_masked = float(np.dot(
+                    gsl._per_channel_unit_vector(img_a.reshape(-1, 3)[mask_bool]),
+                    gsl._per_channel_unit_vector(img_b.reshape(-1, 3)[mask_bool]),
+                ))
+                cv_masked = float(cv2.matchTemplate(img_a, img_b, cv2.TM_CCOEFF_NORMED, mask=mask158)[0, 0])
+                self.assertAlmostEqual(gen_masked, cv_masked, places=4)
+
+                self.assertIn(sid_b, lookalikes.get(sid_a, []))
+                self.assertIn(sid_a, lookalikes.get(sid_b, []))
+
+    def test_review3_p1b_scrollback_continuity_unified_and_pixel_equiv_allowed(self):
+        base_dir = str(ROOT / "assets/resource/base/image/servant_face")
+        cn_dir = str(ROOT / "assets/resource/cn/image/servant_face")
+        catalog = si.load_servant_catalog()
+        a = si.read_tpl(si.resolve_face_path("f_2006000.png", cn_dir, base_dir))
+        b = si.read_tpl(si.resolve_face_path("f_2006001.png", cn_dir, base_dir))
+        origin = _make_list_page([(100, 200, a)])
+        empty = _make_list_page([], bg_shift=310)
+
+        for tag, x, y, img, expect_ok, is_current in (
+            ("stationary", 100, 200, a, True, False),
+            ("vertical", 100, 255, a, True, False),
+            ("different-column", 500, 200, a, False, False),
+            ("different-card", 100, 200, b, False, False),
+            ("different-both", 500, 200, b, False, False),
+            ("current-vertical", 100, 255, a, True, True),
+            ("current-different-card", 100, 200, b, False, True),
+            ("current-different-column", 500, 200, a, False, True),
+        ):
+            with self.subTest(tag=tag):
+                back = _make_list_page([(x, y, img)])
+                detail = _make_list_page([(100, 200, img)])
+                frames = [origin, origin, empty, empty, empty, empty, back, detail]
+                already = {1, 6} if is_current else ()
+                selector, state, _ = self._make_selector(frames, detail_frames={7}, already_selected_at=already)
+                selector._catalog = catalog
+                selector._face_dir = cn_dir
+                selector._face_base_dir = base_dir
+                with patch("skill_select_action.time.sleep"):
+                    report = selector.run_selection({"servant_id": "200600"})
+                self.assertEqual(report.succeeded, expect_ok, report.reason)
+                self.assertEqual(len(state["clicks"]), int(expect_ok))
+
+        # Pixel-equivalent templates under different names must still pass continuity.
+        selector, _, _ = self._make_selector([origin])
+        last_rec = ssa.CandidateRecord(page=0, score=1.0, x=179, y=279, template="tpl_a", masked=True)
+        curr_cand = si.PortraitCandidate(score=1.0, x=179, y=334, template="tpl_b", masked=True)
+        shifted = _make_list_page([(100, 255, a)])
+        ok, reason = selector._verify_same_card_continuity(
+            origin, last_rec, shifted, curr_cand, [("tpl_a", a), ("tpl_b", a.copy())], scrolled=True
+        )
+        self.assertTrue(ok, reason)
+
 
 if __name__ == "__main__":
     unittest.main()

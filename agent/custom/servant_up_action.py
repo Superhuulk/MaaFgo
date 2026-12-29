@@ -19,7 +19,6 @@ import re
 import time
 import json
 import traceback
-import unicodedata
 
 import numpy as np
 import cv2
@@ -30,12 +29,25 @@ from maa.context import Context
 from maa.pipeline import JOCR
 
 import mfaalog
-from battle.data.support_forms import OLGA_ID
 from expball_policy import read_level
 from resource_package import resolve_resource_package
 from box_action import ExecuteBoxTask
-
-BASE_W, BASE_H = 1280, 720
+from servant_identity import (
+    BASE_H,
+    BASE_W,
+    DEFAULT_FACE_THRESHOLD as FACE_THRESHOLD,
+    DEFAULT_MASKED_FACE_THRESHOLD as MASKED_FACE_THRESHOLD,
+    DEFAULT_SERVANT_LIST_ROI as SERVANT_LIST_ROI,
+    ListScrollTracker,
+    SERVANT_FACE_DIR,
+    collect_servant_face_files,
+    norm_img as _norm_img,
+    portrait_mask as _portrait_mask,
+    read_tpl as _read_tpl,
+    resolve_servant,
+    servant_name_pattern as _servant_name_pattern,
+    servant_name_patterns,
+)
 
 # ==================== 模板图 ====================
 # 结束条件判断图（道具不足 / 狗粮用完）
@@ -70,11 +82,7 @@ LEVEL_ROI = (396, 450, 200, 47)
 LEVEL_NUMBERS_ROI = (442, 451, 152, 46)
 
 TH_TEMPLATE = 0.65
-FACE_THRESHOLD = 0.55         # 从者头像匹配阈值（列表头像缩放/变形，比通用模板更宽松）
-# 大图标遮罩匹配未过线时，仍用原整图分数和 FACE_THRESHOLD。
-MASKED_FACE_THRESHOLD = 0.815
 EXP_BONUS_THRESHOLD = 0.90
-SERVANT_LIST_ROI = (60, 171, 935, 549)  # 大小图标共用列表，不含两侧按钮、滚动条或材料统计
 EXP_BONUS_SAMPLE_DELAYS = (0.0, 0.42, 0.57, 0.43, 0.58)
 MAX_FIND_SERVANT_ROUND = 80   # 头像定位最大滚动轮数
 MAX_LEVELUP_ROUND = 120       # 强化最大循环轮数
@@ -83,106 +91,16 @@ MAX_LEVEL_READ_MISSES = 8     # 强化结果过渡时等待等级栏重新可读
 
 # ==================== 模块级原语 ====================
 
-# 只允许目录中的符号缺失或变体，保留称号、前缀和组合从者双方的名字。
-_NAME_DOT = r"[·・･•.． 　]?"
-_NAME_SYMBOLS = {
-    "·": _NAME_DOT, "・": _NAME_DOT, ".": _NAME_DOT, "　": r"[ 　]?",
-    "－": r"[－—–−ー-]?", "＆": r"[＆&]?", "／": r"[／/]?", "＝": r"[＝=]?", "：": r"[：:]?",
-    "〔": r"[〔【（(\[]?", "〕": r"[〕】）)\]]?", "“": r'[“"]?', "”": r'[”"]?',
-}
 
-
-def _servant_name_pattern(name):
-    def part(char):
-        if "Ａ" <= char <= "Ｚ":
-            return f"[{char}{unicodedata.normalize('NFKC', char)}]"
-        return _NAME_SYMBOLS.get(char, re.escape(char))
-
-    return "^" + "".join(part(char) for char in name) + "$"
-
-
-def _norm_img(img):
-    if img is None:
-        return None
-    if hasattr(img, "to_numpy"):
-        img = img.to_numpy()
-    elif not isinstance(img, np.ndarray):
-        try:
-            from PIL import Image
-            if isinstance(img, Image.Image):
-                img = np.array(img)
-        except Exception:
-            pass
-    arr = np.asarray(img)
-    if arr is None or arr.size == 0:
-        return None
-    if arr.ndim == 2:
-        arr = cv2.cvtColor(arr, cv2.COLOR_GRAY2BGR)
-    elif arr.ndim == 3:
-        if arr.shape[2] == 4:
-            arr = arr[:, :, :3]
-        if arr.shape[2] != 3:
-            return None
-    else:
-        return None
-    if arr.dtype != np.uint8:
-        arr = arr.astype(np.uint8)
-    # Maa 截图对象的 native 缓冲区可能在当前调用返回后被复用或释放。
-    # 头像匹配会在同一帧上连续进行多次 cv2 运算，必须持有独立副本。
-    return arr.copy()
-
-
-def _read_tpl(path):
-    if not os.path.isfile(path):
-        return None
-    data = np.fromfile(path, dtype=np.uint8)
-    return cv2.imdecode(data, cv2.IMREAD_COLOR) if data.size else None
-
-
-class _ListScan:
+class _ListScan(ListScrollTracker):
     """连续滑动后列表主体保持不变时换向一次。沿用库存扫描的画面差异标准和连续确认次数。"""
 
     def __init__(self):
-        self.previous = None
-        self.stable = 0
-        self.reverse = False
-
-    def observe(self, image):
-        h, w = image.shape[:2]
-        # 强化列表右侧有素材统计栏，避开顶部按钮、两侧边栏及底部动画。
-        roi = image[round(171 * h / BASE_H):round(645 * h / BASE_H),
-                    round(60 * w / BASE_W):round(995 * w / BASE_W)]
-        gray = cv2.cvtColor(roi, cv2.COLOR_BGR2GRAY)
-        current = cv2.GaussianBlur(cv2.resize(gray, (104, 49), interpolation=cv2.INTER_AREA), (5, 5), 0)
-        same = self.previous is not None and cv2.absdiff(current, self.previous).mean() / 255 <= 0.012
-        self.stable = self.stable + 1 if same else 0
-        self.previous = current
-
-    def can_scroll(self):
-        if self.stable < 3:
-            return True
-        if self.reverse:
-            return False
-        self.reverse = True
-        self.stable = 0
-        mfaalog.info("[强化从者] 列表连续下翻未移动，改为向上查找")
-        return True
-
-
-def _portrait_mask(width, height):
-    """按国服强化列表实测的 158×158 模板坐标排除固定 UI，保留原点击中心。"""
-    mask = np.ones((height, width), dtype=np.uint8)
-    for left, top, right, bottom in (
-        (0, 0, 46, 44),      # 职阶
-        (58, 0, 104, 13),    # 新！
-        (82, 6, 156, 30),    # 消耗
-        (0, 52, 15, 96),     # 锁
-        (62, 105, 158, 120),  # 再临标记
-        (0, 120, 158, 158),   # 已选时「卸除」横跨底部，未选时右侧显示星级
-    ):
-        mask[round(top * height / 158):round(bottom * height / 158),
-             round(left * width / 158):round(right * width / 158)] = 0
-    return mask
+        super().__init__(
+            roi=SERVANT_LIST_ROI,
+            allow_reverse=True,
+            on_reverse=lambda: mfaalog.info("[强化从者] 列表连续下翻未移动，改为向上查找"),
+        )
 
 
 def _compose_exp_portraits(face, badge, sx, sy):
@@ -681,14 +599,12 @@ class ExecuteServantUp(CustomAction):
             return {"class_cn": {}, "servants": []}
 
     def _resolve_servant(self, servant_id):
-        data = self._load_servant_data()
-        servants = data["servants"]
-        if servant_id:
-            for s in servants:
-                if s["id"] == servant_id or servant_id in (s.get("aliases") or []):
-                    return s
+        if not servant_id:
+            return None
+        servant = resolve_servant(servant_id, catalog=self._load_servant_data())
+        if servant is None:
             mfaalog.warning(f"[强化从者] 未找到 id={servant_id} 的从者")
-        return None
+        return servant
 
     # ---------- 界面判断 ----------
 
@@ -881,12 +797,7 @@ class ExecuteServantUp(CustomAction):
         return None
 
     def _verify_servant_name(self, servant):
-        if servant.get("id") == str(OLGA_ID):
-            # 仅奥尔加玛丽按各阶段共有的完整名字确认，允许 U 前缀或第三阶段姓氏残缺。
-            expected = [r"^.*奥尔加玛丽.*$", r"^.*オルガマリー.*$"]
-        else:
-            expected = [_servant_name_pattern(name)
-                        for name in (servant.get("name"), servant.get("name_jp")) if name]
+        expected = servant_name_patterns(servant)
         if not expected:
             mfaalog.error("[强化从者] 缺少目标从者的姓名，无法核对。请在任务中重新选择从者后重试。")
             return False
@@ -937,29 +848,15 @@ class ExecuteServantUp(CustomAction):
     def _find_servant(self, servant, *, verify_selection=False):
         """头像多阶段匹配 + 滚动查找，找到点击进入"""
         sid = servant["id"]
-        # 头像文件结构：f_{基础ID}{形象类型2位}{灵基阶段1位}[d].png
-        #   基础ID = servantId 去掉末尾「00」
-        #   形象类型：00=标准、30~90=灵衣、01/02/10/51 等=特殊形态（杰基尔海德、玛修剧情形态等）
-        #   灵基阶段：0-4；d = 特殊立绘标记（如奥德修斯 ascension1 的 f_4038001d.png）
-        # 动态探测形象类型 00~99，覆盖所有可能，os.path.isfile 过滤不存在的
-        faces = [
-            f"{SERVANT_FACE_DIR}/{name}"
-            for name in servant.get("images") or []
-        ]
-        # images 不完整时仍按规范 ID 和形态别名回填探测；普勒拉蒂的 505600
-        # 与 505700 等多形态从者因此都会加载到同一选择目标中。
-        for identity_id in (sid, *(servant.get("aliases") or [])):
-            prefix = identity_id[:-2] if len(identity_id) > 2 else identity_id
-            for ct in range(100):
-                ct_s = f"{ct:02d}"
-                for stage in range(5):
-                    base = f"{SERVANT_FACE_DIR}/f_{prefix}{ct_s}{stage}"
-                    faces.append(f"{base}.png")
-                    faces.append(f"{base}d.png")
-        # 过滤实际存在的头像
-        faces = list(dict.fromkeys(
-            f for f in faces if os.path.isfile(self._tpl(f))
-        ))
+        face_dir = getattr(self, "face_dir", "")
+        face_base_dir = getattr(self, "face_base_dir", face_dir)
+        if face_dir or face_base_dir:
+            faces = collect_servant_face_files(servant, face_dir, face_base_dir)
+        else:
+            faces = list(dict.fromkeys(
+                f for f in (f"{SERVANT_FACE_DIR}/{name}" for name in (servant.get("images") or []))
+                if os.path.isfile(self._tpl(f))
+            ))
         if not faces:
             mfaalog.error(f"[强化从者] 无头像资源: {sid}")
             return False

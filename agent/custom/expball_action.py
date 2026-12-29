@@ -13,6 +13,7 @@ from maa.custom_action import CustomAction
 
 import mfaalog
 from resource_package import resolve_resource_package
+from servant_identity import CLASS_TEMPLATE_MAP
 from expball_policy import (CardObservation, ExpballConfig, ExpballConfigError,
                             material_allowed, normalize_name, parse_targets,
                             read_level, read_number)
@@ -972,12 +973,7 @@ class ExpballRunner:
         servant = action._resolve_servant(self.config.level_servant_id)
         if servant is None:
             raise ExpballFailure("未找到配置的升级从者")
-        classes = {"saber": "剑士", "archer": "弓兵", "lancer": "枪兵", "rider": "骑兵",
-                   "caster": "魔术师", "assassin": "暗杀者", "berserker": "狂战士",
-                   "ruler": "裁定者", "avenger": "复仇者", "moonCancer": "月之癌",
-                   "alterEgo": "他人格", "foreigner": "降临者", "pretender": "伪装者",
-                   "shielder": "盾兵", "beast": "兽", "unBeast": "兽"}
-        class_name = classes.get(servant.get("class"))
+        class_name = CLASS_TEMPLATE_MAP.get(servant.get("class"))
         if not class_name:
             raise ExpballFailure("升级从者职介无法映射")
         overrides = {

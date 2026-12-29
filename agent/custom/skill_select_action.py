@@ -74,6 +74,63 @@ MAX_ENTRY_CHECKS = 12
 DEFAULT_DETAIL_PORTRAIT_ROI = (40, 120, 335, 480)
 DETAIL_STANDING_FACE_SCALE = 0.60
 
+# Calibrated from real CN 1280x720 skill detail pages (Emiya 4/10,4/10,4/10 & Nitocris 1/10,-,-).
+# Pure read-only ROIs (287px horizontal pitch); zero clicks or upgrade actions.
+SKILL_LEVEL_SLOT_ROIS = (
+    (530, 282, 136, 48),
+    (817, 282, 136, 48),
+    (1104, 282, 136, 48),
+)
+
+
+def parse_skill_level_text(text) -> int | None:
+    """Parse a single active-skill level text like '等级 4/10' or 'Lv.10/10' strictly into 1..10.
+
+    Returns None when empty, locked, or malformed (never guesses a level).
+    """
+    import re
+    raw = str(text or "").strip()
+    if not raw:
+        return None
+    m = re.search(r"(?:等级|等級|Lv\.?|LV\.?)\s*(\d{1,2})\s*/\s*10\b", raw)
+    if not m:
+        return None
+    lvl = int(m.group(1))
+    return lvl if 1 <= lvl <= 10 else None
+
+
+def read_skill_levels_readonly(context, detail_img, *, sx=1.0, sy=1.0):
+    """Read the 3 active-skill slot levels (1..10 or None if locked/unreadable) with zero side effects.
+
+    Requires detail_img to already be verified as the active-skill detail page.
+    Returns (levels_tuple, raw_texts_tuple) of length 3.
+    """
+    if detail_img is None or context is None:
+        return (None, None, None), ("", "", "")
+    import maa.pipeline as mp
+    levels = []
+    raws = []
+    for x, y, w, h in SKILL_LEVEL_SLOT_ROIS:
+        roi = (
+            int(round(x * sx)),
+            int(round(y * sy)),
+            max(1, int(round(w * sx))),
+            max(1, int(round(h * sy))),
+        )
+        res = context.run_recognition_direct("OCR", mp.JOCR(roi=roi), detail_img)
+        texts = [getattr(it, "text", "") for it in (res.all_results if res and res.all_results else [])]
+        joined = " ".join(t for t in texts if t).strip()
+        raws.append(joined)
+        parsed = None
+        for t in texts:
+            parsed = parse_skill_level_text(t)
+            if parsed is not None:
+                break
+        if parsed is None and joined:
+            parsed = parse_skill_level_text(joined)
+        levels.append(parsed)
+    return tuple(levels), tuple(raws)
+
 
 @dataclass(frozen=True)
 class SkillSelectConfig:
@@ -457,91 +514,106 @@ class SkillServantSelector:
         self, detail_img, templates, same_name_peers, get_competitors, config, report,
         *, face_files=(), catalog=None,
     ):
-        """Require independent detail-page visual proof whenever same-name peers exist."""
+        """Require independent detail-page visual proof whenever same-name peers exist.
+
+        Evaluates target and same-name peers symmetrically over the full detail_portrait_roi
+        at every evaluated scale (list scale and, when distinct, the 0.60x standing-art scale).
+        A weak plain match (< masked_threshold) can never alone prove internal ID, and any
+        competitor within min_score_margin anywhere in detail_portrait_roi rejects.
+        """
         if not same_name_peers:
             return True
-        t0 = time.perf_counter()
-        active_scale = self.card_scale
-        active_templates = templates
-        result = find_portrait_candidates(
-            detail_img,
-            active_templates,
-            roi=config.detail_portrait_roi,
-            sx=self.sx,
-            sy=self.sy,
-            plain_threshold=config.plain_threshold,
-            masked_threshold=config.masked_threshold,
-            min_score_margin=config.min_score_margin,
-            mask_fn=portrait_mask,
-        )
-        # Real CN skill detail page shows standing saint graph where face matches ~0.60x
-        # (whereas list-scale templates may only yield a weak plain hit ~0.60).
-        if (
-            result.best_score < config.masked_threshold
-            and face_files
-            and abs(active_scale - DETAIL_STANDING_FACE_SCALE) > 0.05
-        ):
-            detail_tpls, _ = load_scaled_portraits(
-                face_files,
-                self._face_dir,
-                self._face_base_dir,
-                self.sx * DETAIL_STANDING_FACE_SCALE,
-                self.sy * DETAIL_STANDING_FACE_SCALE,
+        if catalog is None:
+            report.status = "unverified_identity"
+            report.reason = "存在同名从者，但缺少目录信息以构建对称竞争对照，已拒绝自动核实（请手选）"
+            return False
+
+        comp_files = []
+        for peer in same_name_peers:
+            peer_owned, _ = collect_unique_servant_face_files(
+                peer, self._face_dir, self._face_base_dir, catalog=catalog
             )
-            if detail_tpls:
-                detail_res = find_portrait_candidates(
+            comp_files.extend(peer_owned)
+        comp_files = list(dict.fromkeys(comp_files))
+        if not comp_files:
+            report.status = "unverified_identity"
+            report.reason = "存在同名从者，但缺少同名对照头像模板，无法独立核验内部 ID（请手选）"
+            return False
+
+        scales_to_check = [self.card_scale]
+        if face_files and abs(self.card_scale - DETAIL_STANDING_FACE_SCALE) > 0.05:
+            scales_to_check.append(DETAIL_STANDING_FACE_SCALE)
+
+        best_target_score = -1.0
+        best_target_tpl = ""
+        best_target_ambiguous = False
+        best_comp_score = -1.0
+        best_comp_tpl = ""
+
+        t0 = time.perf_counter()
+        try:
+            for sc in scales_to_check:
+                if abs(sc - self.card_scale) <= 1e-6:
+                    t_tpls = templates
+                else:
+                    t_tpls, _ = load_scaled_portraits(
+                        face_files, self._face_dir, self._face_base_dir,
+                        self.sx * sc, self.sy * sc,
+                    )
+                c_tpls, _ = load_scaled_portraits(
+                    comp_files, self._face_dir, self._face_base_dir,
+                    self.sx * sc, self.sy * sc,
+                )
+                if not t_tpls or not c_tpls:
+                    continue
+                cluster_r = max(16, int(round(48 * sc)))
+                t_res = find_portrait_candidates(
                     detail_img,
-                    detail_tpls,
+                    t_tpls,
                     roi=config.detail_portrait_roi,
                     sx=self.sx,
                     sy=self.sy,
                     plain_threshold=config.plain_threshold,
                     masked_threshold=config.masked_threshold,
-                    cluster_radius_px=max(16, int(round(48 * DETAIL_STANDING_FACE_SCALE))),
+                    cluster_radius_px=cluster_r,
                     min_score_margin=config.min_score_margin,
                     mask_fn=portrait_mask,
                 )
-                if detail_res.candidates and detail_res.best_score > result.best_score:
-                    result = detail_res
-                    active_scale = DETAIL_STANDING_FACE_SCALE
-                    active_templates = detail_tpls
-        self._recognition_ms += (time.perf_counter() - t0) * 1000.0
-        if not result.candidates or result.ambiguous_similarity:
-            report.status = "unverified_identity"
-            report.reason = "存在同名从者，但详情页缺少可区分目标内部 ID 的视觉证据，已拒绝自动核实（请手选）"
-            return False
-        if abs(active_scale - self.card_scale) > 0.05 and catalog is not None:
-            comp_files = []
-            for peer in same_name_peers:
-                peer_owned, _ = collect_unique_servant_face_files(
-                    peer, self._face_dir, self._face_base_dir, catalog=catalog
+                c_res = find_portrait_candidates(
+                    detail_img,
+                    c_tpls,
+                    roi=config.detail_portrait_roi,
+                    sx=self.sx,
+                    sy=self.sy,
+                    plain_threshold=config.plain_threshold,
+                    masked_threshold=config.masked_threshold,
+                    cluster_radius_px=cluster_r,
+                    min_score_margin=config.min_score_margin,
+                    mask_fn=portrait_mask,
                 )
-                comp_files.extend(peer_owned)
-            competitor_templates, _ = load_scaled_portraits(
-                list(dict.fromkeys(comp_files)),
-                self._face_dir,
-                self._face_base_dir,
-                self.sx * active_scale,
-                self.sy * active_scale,
-            )
-        else:
-            competitor_templates = get_competitors()
-        # Detail page displays a single servant card; when the top hit is a strong masked
-        # face match, disambiguate that single face rather than secondary plain-pass texture hits.
-        detail_cands = (
-            result.candidates[:1]
-            if result.candidates[0].masked and result.candidates[0].score >= config.masked_threshold
-            else result.candidates
-        )
-        kept, peer_ambiguous, peer_reason = self._disambiguate_candidates(
-            detail_img, detail_cands, same_name_peers, competitor_templates, config,
-            mask_fn=portrait_mask, scale=active_scale,
-        )
-        if peer_ambiguous or len(kept) != 1:
+                if t_res.candidates and t_res.candidates[0].score > best_target_score:
+                    best_target_score = t_res.candidates[0].score
+                    best_target_tpl = t_res.candidates[0].template
+                    best_target_ambiguous = t_res.ambiguous_similarity
+                if c_res.best_score > best_comp_score:
+                    best_comp_score = c_res.best_score
+                    best_comp_tpl = c_res.best_template
+        finally:
+            self._recognition_ms += (time.perf_counter() - t0) * 1000.0
+
+        # Weak plain hits (< masked_threshold) cannot independently prove internal ID.
+        if best_target_score < config.masked_threshold or best_target_ambiguous:
             report.status = "unverified_identity"
             report.reason = (
-                peer_reason
-                or "详情页视觉特征与同名其他从者不匹配或存在歧义，无法确认目标内部 ID"
+                f"存在同名从者，详情页目标视觉证据不足 ({best_target_score:.3f} < {config.masked_threshold:.3f})，"
+                "已拒绝自动核实（请手选）"
+            )
+            return False
+        if best_comp_score >= best_target_score - config.min_score_margin:
+            report.status = "unverified_identity"
+            report.reason = (
+                f"详情页目标 ({best_target_score:.3f}, {best_target_tpl}) 与同名从者 "
+                f"({best_comp_score:.3f}, {best_comp_tpl}) 区分度不足 {config.min_score_margin:.2f}，已拒绝核实"
             )
             return False
         return True
@@ -769,6 +841,13 @@ class SkillServantSelector:
         """Navigate back to target_page after scanning forward to check duplicates."""
         if last_page == target_page:
             return True
+        if target_page == 0 and last_page > 0:
+            # Reuse the calibrated top-reset node directly for page-0 targets instead of
+            # swiping back page-by-page; caller still re-verifies candidate continuity.
+            return self._run_step(
+                "技能选人-列表回顶", "技能选人-列表回顶完成",
+                reset=("技能选人-列表回顶执行",),
+            )
         if last_page > target_page:
             steps = last_page - target_page
             for _ in range(steps):
@@ -988,11 +1067,20 @@ class SkillServantSelector:
                     report.status, report.reason = "stopped", "任务已取消"
                     return self._finish(report, started_at)
                 retries_before = self._context.get_hit_count("搓丸子网络-重试")
-                self._run_step("搓丸子网络-等待恢复", "搓丸子网络-界面无通信弹窗")
+                network_ok = self._run_step("搓丸子网络-等待恢复", "搓丸子网络-界面无通信弹窗")
                 if self._stopping():
                     report.status, report.reason = "stopped", "任务已取消"
                     return self._finish(report, started_at)
-                if self._context.get_hit_count("搓丸子网络-重试") != retries_before:
+                if not network_ok:
+                    report.status = "error"
+                    report.reason = "等待网络恢复未确认完成，已停止（避免基于未恢复画面继续扫描或操作）"
+                    return self._finish(report, started_at)
+                network_retried = self._context.get_hit_count("搓丸子网络-重试") != retries_before
+                if network_retried:
+                    if page_index > 0:
+                        report.status = "ambiguous"
+                        report.reason = "翻页扫描期间发生网络重试，无法保证跨页扫描连续性，已停止"
+                        return self._finish(report, started_at)
                     image = None
                     reused_verified_frame = False
 
@@ -1012,6 +1100,22 @@ class SkillServantSelector:
                         report.status = "wrong_page"
                         report.reason = "查找期间页面发生切换或被遮挡，已停止"
                         return self._finish(report, started_at)
+                    if page_index == 0 and network_retried:
+                        if not self._reco(LIST_TOP_NODE, frame):
+                            report.status = "stopped" if self._stopping() else "ambiguous"
+                            report.reason = (
+                                "任务已取消"
+                                if self._stopping()
+                                else "首屏网络恢复后列表不再位于顶部，无法排除上方存在多副本，已停止"
+                            )
+                            return self._finish(report, started_at)
+                        new_scale, _ = detect_list_card_scale(frame, self.sx, self.sy)
+                        if abs(new_scale - self.card_scale) > 0.01:
+                            report.status = "ambiguous"
+                            report.reason = (
+                                f"首屏网络恢复后列表缩放档位发生变化 ({self.card_scale:.4f} → {new_scale:.4f})，已停止"
+                            )
+                            return self._finish(report, started_at)
                 reused_verified_frame = False
 
                 pixel_identical = (

@@ -700,6 +700,115 @@ class SkillSelectActionTests(unittest.TestCase):
                             self.assertEqual(report.status, "already_selected" if selected else "selected")
                             self.assertEqual(len(state["clicks"]), 1)
 
+    def test_p1a_same_name_detail_rejects_wrong_peer_at_different_position_and_scale(self):
+        base_dir = str(ROOT / "assets/resource/base/image/servant_face")
+        cn_dir = str(ROOT / "assets/resource/cn/image/servant_face")
+        catalog = si.load_servant_catalog()
+        caster_img = si.read_tpl(si.resolve_face_path("f_5012000.png", cn_dir, base_dir))
+        assassin_img = si.read_tpl(si.resolve_face_path("f_6028004.png", cn_dir, base_dir))
+        list_frame = _make_list_page([(100, 200, caster_img)])
+        # Low-texture detail page containing only 0.60x Assassin Nitocris (same name, wrong ID).
+        detail_wrong = np.full((720, 1280, 3), 120, dtype=np.uint8)
+        scaled_ass = cv2.resize(assassin_img, (95, 95), interpolation=cv2.INTER_AREA)
+        detail_wrong[195:290, 130:225] = scaled_ass
+        frames = [list_frame, list_frame, list_frame, list_frame, list_frame, list_frame, detail_wrong]
+        selector, state, _ = self._make_selector(frames, detail_frames={6})
+        selector._catalog = catalog
+        selector._face_dir = cn_dir
+        selector._face_base_dir = base_dir
+        with patch("skill_select_action.time.sleep"):
+            report = selector.run_selection({"servant_id": "501200"})
+        self.assertEqual(report.status, "unverified_identity")
+        self.assertFalse(report.identity_verified)
+
+    def test_p1b_network_wait_failure_stops_immediately_without_swipes_or_clicks(self):
+        page = _make_list_page([(100, 200, self.target_img)])
+        selector, state, ctx = self._make_selector([page] * 7, detail_frames={6})
+        orig_run = ctx.run_task
+
+        def fail_wait(entry, pipeline_override=None):
+            out = orig_run(entry, pipeline_override)
+            if entry == "搓丸子网络-等待恢复":
+                out.status.succeeded = False
+                out.nodes = []
+            return out
+
+        ctx.run_task = fail_wait
+        with patch("skill_select_action.time.sleep"):
+            report = selector.run_selection({"servant_id": "2300100"})
+        self.assertEqual(report.status, "error")
+        self.assertFalse(report.succeeded)
+        self.assertEqual(state["swipes"], 0)
+        self.assertEqual(state["clicks"], [])
+
+    def test_p1b_network_retry_revalidates_top_on_page0_and_aborts_on_later_pages(self):
+        page = _make_list_page([(100, 200, self.target_img)])
+        # 1. Page-0 retry followed by off-top fresh frame -> ambiguous, 0 clicks.
+        selector, state, ctx = self._make_selector([page] * 8, detail_frames={7})
+        retries = {"n": 0}
+        orig_run = ctx.run_task
+        orig_reco = ctx.run_recognition
+
+        def bump_on_first_wait(entry, pipeline_override=None):
+            if entry == "搓丸子网络-等待恢复" and retries["n"] == 0:
+                retries["n"] = 1
+            return orig_run(entry, pipeline_override)
+
+        def off_top_after_retry(node, image, pipeline_override=None):
+            if node == ssa.LIST_TOP_NODE and state["shot"] >= 3:
+                return NS(hit=False)
+            return orig_reco(node, image, pipeline_override)
+
+        ctx.run_task = bump_on_first_wait
+        ctx.run_recognition = off_top_after_retry
+        ctx.get_hit_count = lambda n: retries["n"] if n == "搓丸子网络-重试" else 0
+        with patch("skill_select_action.time.sleep"):
+            report = selector.run_selection({"servant_id": "2300100"})
+        self.assertEqual(report.status, "ambiguous")
+        self.assertEqual(state["clicks"], [])
+
+        # 2. Mid-scan (page > 0) network retry -> stops as ambiguous, 0 clicks.
+        empty = _make_list_page([], bg_shift=200)
+        selector2, state2, ctx2 = self._make_selector([page, page, empty, empty, empty, empty, page, page], detail_frames={7})
+        retries2 = {"n": 0}
+        waits2 = {"n": 0}
+        orig_run2 = ctx2.run_task
+
+        def bump_on_second_wait(entry, pipeline_override=None):
+            if entry == "搓丸子网络-等待恢复":
+                waits2["n"] += 1
+                if waits2["n"] == 2:
+                    retries2["n"] = 1
+            return orig_run2(entry, pipeline_override)
+
+        ctx2.run_task = bump_on_second_wait
+        ctx2.get_hit_count = lambda n: retries2["n"] if n == "搓丸子网络-重试" else 0
+        with patch("skill_select_action.time.sleep"):
+            report2 = selector2.run_selection({"servant_id": "2300100"})
+        self.assertEqual(report2.status, "ambiguous")
+        self.assertEqual(state2["clicks"], [])
+
+    def test_page0_scrollback_reuses_top_reset_without_upward_swipes(self):
+        origin = _make_list_page([(100, 200, self.target_img)])
+        empty = _make_list_page([], bg_shift=310)
+        frames = [origin, origin, empty, empty, empty, empty, origin, origin]
+        selector, state, _ = self._make_selector(frames, detail_frames={7})
+        with patch("skill_select_action.time.sleep"):
+            report = selector.run_selection({"servant_id": "2300100"})
+        self.assertTrue(report.succeeded, report.reason)
+        self.assertTrue(report.identity_verified)
+        self.assertNotIn("技能选人-列表上滑", state["steps"])
+        self.assertEqual(state["steps"].count("技能选人-列表回顶"), 2)
+
+    def test_f2_parse_skill_level_text_readonly(self):
+        self.assertEqual(ssa.parse_skill_level_text("等级 4/10"), 4)
+        self.assertEqual(ssa.parse_skill_level_text("等级10/10"), 10)
+        self.assertEqual(ssa.parse_skill_level_text("Lv.1/10"), 1)
+        self.assertIsNone(ssa.parse_skill_level_text(""))
+        self.assertIsNone(ssa.parse_skill_level_text("等级 0/10"))
+        self.assertIsNone(ssa.parse_skill_level_text("等级 11/10"))
+        self.assertIsNone(ssa.parse_skill_level_text("可以强化"))
+
 
 if __name__ == "__main__":
     unittest.main()

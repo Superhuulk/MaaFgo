@@ -280,7 +280,7 @@ class SkillSelectActionTests(unittest.TestCase):
             report = selector.run_selection({"servant_id": "2300100"})
         self.assertEqual(report.status, "selected", report.reason)
         self.assertTrue(report.identity_verified)
-        self.assertEqual(report.identity_source, "card_name")
+        self.assertEqual(report.identity_source, "card_name+detail_portrait")
         self.assertEqual(report.candidate_clicks, 1)
         self.assertEqual(state["clicks"], [(179, 279)])
         self.assertEqual(report.templates_loaded, 1)
@@ -351,11 +351,11 @@ class SkillSelectActionTests(unittest.TestCase):
 
     def test_case5_already_selected_closes_list_without_clicking_card(self):
         page = _make_list_page([(100, 200, self.target_img)])
-        # Shot 0 verifies entry; shots 1..4 scan & confirm bottom plateau; shot 5 is detail.
+        # Shot 0 verifies entry; shots 1..4 scan & confirm bottom; shot 5 rechecks before close; shot 6 is detail.
         selector, state, _ = self._make_selector(
-            [page, page, page, page, page, page],
-            already_selected_at={1},
-            detail_frames={5},
+            [page, page, page, page, page, page, page],
+            already_selected_at={1, 5},
+            detail_frames={6},
         )
         with patch("skill_select_action.time.sleep"):
             report = selector.run_selection({"servant_id": "2300100"})
@@ -410,7 +410,7 @@ class SkillSelectActionTests(unittest.TestCase):
         with patch("skill_select_action.time.sleep"):
             report3 = selector3.run_selection({"servant_id": "2300100"})
         self.assertEqual(report3.status, "selected")
-        self.assertEqual(report3.identity_source, "profile_name")
+        self.assertEqual(report3.identity_source, "profile_name+detail_portrait")
         self.assertIn("技能选人-关闭从者资料", state3["steps"])
 
         # Cancellation mid-run stops immediately.
@@ -470,6 +470,82 @@ class SkillSelectActionTests(unittest.TestCase):
         report3 = selector3.run_selection({"servant_id": "2300100", "verify_cross_page_duplicates": False})
         self.assertEqual(report3.status, "invalid_target")
         self.assertFalse(report3.identity_verified)
+        self.assertEqual(state3["clicks"], [])
+
+    def test_review2_p1a_detail_same_name_mismatch_and_visual_lookalikes(self):
+        base_dir = str(ROOT / "assets/resource/base/image/servant_face")
+        cn_dir = str(ROOT / "assets/resource/cn/image/servant_face")
+        catalog = si.load_servant_catalog()
+
+        # Post-selection detail shows wrong same-name servant (e.g. 501200 list -> 602800 detail, or 2300100 -> 2300200).
+        for sid, detail_sid, expect_ok in (("501200", "602800", False), ("2300100", "2300200", False), ("501200", "501200", True)):
+            with self.subTest(after=(sid, detail_sid)):
+                p_list = si.read_tpl(si.resolve_face_path(si.resolve_servant(sid, catalog=catalog)["images"][0], cn_dir, base_dir))
+                p_det = si.read_tpl(si.resolve_face_path(
+                    si.resolve_servant(detail_sid, catalog=catalog)["images"][2 if detail_sid == "602800" else 0],
+                    cn_dir, base_dir,
+                ))
+                page = _make_list_page([(100, 200, p_list)])
+                detail_page = _make_list_page([(100, 200, p_det)])
+                selector, _state, _ = self._make_selector([page] * 6 + [detail_page] * 2, detail_frames={6, 7})
+                selector._catalog = catalog
+                selector._face_dir = cn_dir
+                selector._face_base_dir = base_dir
+                with patch("skill_select_action.time.sleep"):
+                    report = selector.run_selection({"servant_id": sid})
+                self.assertEqual(report.succeeded, expect_ok, report.reason)
+                self.assertEqual(report.identity_verified, expect_ok)
+
+        # Visually similar different-name servants (604300 vs 604500, 200300 vs 103200): zero clicks on wrong servant.
+        for target_id, wrong_img in (("604300", "f_6045300.png"), ("604500", "f_6043300.png"),
+                                     ("200300", "f_1032002.png"), ("103200", "f_2003001.png")):
+            with self.subTest(lookalike=(target_id, wrong_img)):
+                img = si.read_tpl(si.resolve_face_path(wrong_img, cn_dir, base_dir))
+                page = _make_list_page([(100, 200, img)])
+                selector, state, _ = self._make_selector([page] * 7, detail_frames={6})
+                selector._catalog = catalog
+                selector._face_dir = cn_dir
+                selector._face_base_dir = base_dir
+                with patch("skill_select_action.time.sleep"):
+                    report = selector.run_selection({"servant_id": target_id})
+                self.assertFalse(report.succeeded)
+                self.assertEqual(state["clicks"], [])
+
+    def test_review2_p1b_mixed_channels_low_diff_gap_moved_and_gone_selected(self):
+        # Mixed native + center-occluded square card on same screen must detect both.
+        occluded = self.target_img.copy()
+        occluded[47:111, 47:111] = 255
+        mixed = _make_list_page([(100, 200, self.target_img), (500, 200, occluded)])
+        res = si.find_portrait_candidates(mixed, [("target", self.target_img)])
+        self.assertEqual(len(res.candidates), 2)
+
+        # Low-diff gap frame (same bg_shift as p1) breaks continuity -> ambiguous.
+        p1 = _make_list_page([(100, 480, self.target_img)], bg_shift=240)
+        gap_same_bg = _make_list_page([], bg_shift=240)
+        p2 = _make_list_page([(100, 240, self.target_img)], bg_shift=480)
+        selector, state, _ = self._make_selector([p1, p1, gap_same_bg, p2, p2, p2, p2, p2, p2], detail_frames={8})
+        with patch("skill_select_action.time.sleep"):
+            report = selector.run_selection({"servant_id": "2300100"})
+        self.assertEqual(report.status, "ambiguous")
+        self.assertEqual(state["clicks"], [])
+
+        # Card teleports from x=179 to x=579 on confirm_frame without scroll -> ambiguous, 0 clicks.
+        one = _make_list_page([(100, 200, self.target_img)])
+        moved = _make_list_page([(500, 200, self.target_img)])
+        selector2, state2, _ = self._make_selector([one] * 5 + [moved, moved], detail_frames={6})
+        with patch("skill_select_action.time.sleep"):
+            report2 = selector2.run_selection({"servant_id": "2300100"})
+        self.assertEqual(report2.status, "ambiguous")
+        self.assertEqual(state2["clicks"], [])
+
+        # Already-selected card disappears before closing list -> must NOT report already_selected.
+        empty = _make_list_page([])
+        selector3, state3, _ = self._make_selector(
+            [one, one, empty, empty, empty, empty], already_selected_at={1, 2, 3, 4}, detail_frames={5}
+        )
+        with patch("skill_select_action.time.sleep"):
+            report3 = selector3.run_selection({"servant_id": "2300100"})
+        self.assertFalse(report3.succeeded)
         self.assertEqual(state3["clicks"], [])
 
 

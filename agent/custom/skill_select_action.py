@@ -28,6 +28,7 @@ from servant_identity import (
     collect_unique_servant_face_files,
     find_confusable_servants,
     find_portrait_candidates,
+    find_same_name_servants,
     load_scaled_portraits,
     load_servant_catalog,
     norm_img,
@@ -66,6 +67,7 @@ DEFAULT_ENTRY_TIMEOUT_S = 10.0
 DEFAULT_DETAIL_TIMEOUT_S = 10.0
 DEFAULT_POLL_INTERVAL_S = 0.25
 MAX_ENTRY_CHECKS = 12
+DEFAULT_DETAIL_PORTRAIT_ROI = (40, 140, 340, 520)
 
 
 @dataclass(frozen=True)
@@ -81,6 +83,7 @@ class SkillSelectConfig:
     masked_threshold: float = DEFAULT_MASKED_FACE_THRESHOLD
     min_score_margin: float = 0.05
     list_roi: tuple[int, int, int, int] = DEFAULT_SERVANT_LIST_ROI
+    detail_portrait_roi: tuple[int, int, int, int] = DEFAULT_DETAIL_PORTRAIT_ROI
 
 
 @dataclass
@@ -135,7 +138,7 @@ def _parse_bool(value, default=False):
     raise ValueError(f"非法布尔配置值: {value!r}")
 
 
-def parse_skill_select_config(attach, *, list_roi=None):
+def parse_skill_select_config(attach, *, list_roi=None, detail_portrait_roi=None):
     """Validate F1 attach configuration strictly."""
     raw_id = attach.get("servant_id")
     sid = str(raw_id or "").strip()
@@ -155,6 +158,12 @@ def parse_skill_select_config(attach, *, list_roi=None):
     roi_tuple = tuple(int(v) for v in roi)
     if roi_tuple[2] <= 0 or roi_tuple[3] <= 0:
         raise ValueError(f"list_roi 宽高必须大于 0，当前为 {roi_tuple!r}")
+    d_roi = attach.get("detail_portrait_roi") or detail_portrait_roi or DEFAULT_DETAIL_PORTRAIT_ROI
+    if not isinstance(d_roi, (list, tuple)) or len(d_roi) != 4:
+        raise ValueError(f"detail_portrait_roi 必须为 4 元坐标 [x, y, w, h]，当前为 {d_roi!r}")
+    d_roi_tuple = tuple(int(v) for v in d_roi)
+    if d_roi_tuple[2] <= 0 or d_roi_tuple[3] <= 0:
+        raise ValueError(f"detail_portrait_roi 宽高必须大于 0，当前为 {d_roi_tuple!r}")
     verify_cross_page = _parse_bool(attach.get("verify_cross_page_duplicates"), True)
     if not verify_cross_page:
         raise ValueError("F1 禁止关闭跨页多副本核验（verify_cross_page_duplicates 必须为 true）")
@@ -170,6 +179,7 @@ def parse_skill_select_config(attach, *, list_roi=None):
         masked_threshold=float(attach.get("masked_threshold", DEFAULT_MASKED_FACE_THRESHOLD)),
         min_score_margin=float(attach.get("min_score_margin", 0.05)),
         list_roi=roi_tuple,
+        detail_portrait_roi=d_roi_tuple,
     )
 
 
@@ -403,7 +413,40 @@ class SkillServantSelector:
             time.sleep(DEFAULT_POLL_INTERVAL_S)
         return None
 
-    def _verify_identity(self, servant, config, report):
+    def _verify_detail_same_name_portrait(self, detail_img, templates, same_name_peers, get_competitors, config, report):
+        """Require independent detail-page visual proof whenever same-name peers exist."""
+        if not same_name_peers:
+            return True
+        t0 = time.perf_counter()
+        result = find_portrait_candidates(
+            detail_img,
+            templates,
+            roi=config.detail_portrait_roi,
+            sx=self.sx,
+            sy=self.sy,
+            plain_threshold=config.plain_threshold,
+            masked_threshold=config.masked_threshold,
+            min_score_margin=config.min_score_margin,
+        )
+        self._recognition_ms += (time.perf_counter() - t0) * 1000.0
+        if not result.candidates or result.ambiguous_similarity:
+            report.status = "unverified_identity"
+            report.reason = "存在同名从者，但详情页缺少可区分目标内部 ID 的视觉证据，已拒绝自动核实（请手选）"
+            return False
+        competitor_templates = get_competitors()
+        kept, peer_ambiguous, peer_reason = self._disambiguate_candidates(
+            detail_img, result.candidates, same_name_peers, competitor_templates, config
+        )
+        if peer_ambiguous or len(kept) != 1:
+            report.status = "unverified_identity"
+            report.reason = (
+                peer_reason
+                or "详情页视觉特征与同名其他从者不匹配或存在歧义，无法确认目标内部 ID"
+            )
+            return False
+        return True
+
+    def _verify_identity(self, servant, config, report, *, templates=(), same_name_peers=(), get_competitors=None):
         patterns_card = servant_name_patterns(servant, include_card_name=True)
         patterns_profile = servant_name_patterns(servant, include_card_name=False)
         if not patterns_profile:
@@ -418,46 +461,57 @@ class SkillServantSelector:
             report.status = "unverified_identity"
             report.reason = "选人后未能确认进入主动技能详情页，无法核验目标身份"
             return False
+
+        name_source = None
         if self._reco(CARD_NAME_NODE, detail_img, {
             CARD_NAME_NODE: {"recognition": {"param": {"expected": patterns_card}}}
         }):
+            name_source = "card_name"
+        else:
+            # 卡面小字不可读时回退资料页大字姓名；姓名不符时保留资料页现场并停止。
+            if not self._run_step(
+                "技能选人-打开从者资料", "技能选人-从者资料就绪",
+                reset=("技能选人-长按从者资料",),
+            ):
+                if self._stopping():
+                    report.status, report.reason = "stopped", "任务已取消"
+                else:
+                    report.status = "unverified_identity"
+                    report.reason = "卡面姓名未命中且无法打开从者资料页进行复核"
+                return False
+            profile_img = self._shot()
+            if self._stopping():
+                report.status, report.reason = "stopped", "任务已取消"
+                return False
+            if profile_img is None or not self._reco(PROFILE_NAME_NODE, profile_img, {
+                PROFILE_NAME_NODE: {"recognition": {"param": {"expected": patterns_profile}}}
+            }):
+                report.status = "unverified_identity"
+                report.reason = f"资料页姓名未能确认目标为 {servant['name']}({servant['id']})，已保留现场停止"
+                return False
+            if not self._run_step(
+                "技能选人-关闭从者资料", "技能选人-从者资料已关闭",
+                reset=("技能选人-执行关闭从者资料", "技能选人-复核资料关闭按钮"),
+            ):
+                if self._stopping():
+                    report.status, report.reason = "stopped", "任务已取消"
+                else:
+                    report.status = "unverified_identity"
+                    report.reason = "资料页已核对姓名，但未能确认关闭资料并返回主动技能详情页"
+                return False
+            name_source = "profile_name"
+
+        if same_name_peers:
+            if not self._verify_detail_same_name_portrait(
+                detail_img, templates, same_name_peers, get_competitors or (lambda: ()), config, report
+            ):
+                return False
             report.identity_verified = True
-            report.identity_source = "card_name"
+            report.identity_source = f"{name_source}+detail_portrait"
             return True
 
-        # 卡面小字不可读时回退资料页大字姓名；姓名不符时保留资料页现场并停止。
-        if not self._run_step(
-            "技能选人-打开从者资料", "技能选人-从者资料就绪",
-            reset=("技能选人-长按从者资料",),
-        ):
-            if self._stopping():
-                report.status, report.reason = "stopped", "任务已取消"
-            else:
-                report.status = "unverified_identity"
-                report.reason = "卡面姓名未命中且无法打开从者资料页进行复核"
-            return False
-        profile_img = self._shot()
-        if self._stopping():
-            report.status, report.reason = "stopped", "任务已取消"
-            return False
-        if profile_img is None or not self._reco(PROFILE_NAME_NODE, profile_img, {
-            PROFILE_NAME_NODE: {"recognition": {"param": {"expected": patterns_profile}}}
-        }):
-            report.status = "unverified_identity"
-            report.reason = f"资料页姓名未能确认目标为 {servant['name']}({servant['id']})，已保留现场停止"
-            return False
-        if not self._run_step(
-            "技能选人-关闭从者资料", "技能选人-从者资料已关闭",
-            reset=("技能选人-执行关闭从者资料", "技能选人-复核资料关闭按钮"),
-        ):
-            if self._stopping():
-                report.status, report.reason = "stopped", "任务已取消"
-            else:
-                report.status = "unverified_identity"
-                report.reason = "资料页已核对姓名，但未能确认关闭资料并返回主动技能详情页"
-            return False
         report.identity_verified = True
-        report.identity_source = "profile_name"
+        report.identity_source = name_source
         return True
 
     def _disambiguate_candidates(self, frame, candidates, confusable_peers, competitor_templates, config):
@@ -531,7 +585,10 @@ class SkillServantSelector:
             return True
         return False
 
-    def _select_and_verify(self, servant, unique_hit, is_current, config, report):
+    def _select_and_verify(
+        self, servant, unique_hit, is_current, config, report,
+        *, templates=(), same_name_peers=(), get_competitors=None,
+    ):
         if is_current:
             ok = self._run_step(
                 "技能选人-关闭列表", "技能选人-关闭列表执行",
@@ -541,7 +598,10 @@ class SkillServantSelector:
                 report.status = "stopped" if self._stopping() else "error"
                 report.reason = "任务已取消" if self._stopping() else "关闭选人列表以保留当前选中从者失败"
                 return False
-            if not self._verify_identity(servant, config, report):
+            if not self._verify_identity(
+                servant, config, report,
+                templates=templates, same_name_peers=same_name_peers, get_competitors=get_competitors,
+            ):
                 return False
             report.status = "already_selected"
             report.reason = f"目标 {servant['name']}({servant['id']}) 已是当前选中从者，已保留选择并完成身份核验"
@@ -561,7 +621,10 @@ class SkillServantSelector:
             report.reason = "任务已取消" if self._stopping() else "点击唯一候选失败"
             return False
         report.candidate_clicks += 1
-        if not self._verify_identity(servant, config, report):
+        if not self._verify_identity(
+            servant, config, report,
+            templates=templates, same_name_peers=same_name_peers, get_competitors=get_competitors,
+        ):
             return False
         report.status = "selected"
         report.reason = f"已唯一选中并核验 {servant['name']}({servant['id']})"
@@ -575,8 +638,12 @@ class SkillServantSelector:
         try:
             list_node = self._context.get_node_data(LIST_READY_NODE) or {}
             default_roi = (list_node.get("attach") or {}).get("list_roi")
+            detail_node = self._context.get_node_data(DETAIL_READY_NODE) or {}
+            default_detail_roi = (detail_node.get("attach") or {}).get("detail_portrait_roi")
             try:
-                config = parse_skill_select_config(attach, list_roi=default_roi)
+                config = parse_skill_select_config(
+                    attach, list_roi=default_roi, detail_portrait_roi=default_detail_roi
+                )
             except ValueError as exc:
                 report.status, report.reason = "invalid_target", str(exc)
                 return self._finish(report, started_at)
@@ -633,7 +700,9 @@ class SkillServantSelector:
                     return self._finish(report, started_at)
                 image = None
 
-            # 4. Load ONLY target servant's uniquely owned face templates (and small confusable peer set).
+            # 4. Load ONLY target servant's uniquely owned face templates.
+            # Competitor templates (small same-name / alias / precomputed lookalike set)
+            # are lazy-loaded only if a candidate actually hits on screen.
             self._init_dirs()
             t_load = time.perf_counter()
             face_files, _excluded_files = collect_unique_servant_face_files(
@@ -642,17 +711,8 @@ class SkillServantSelector:
             templates, skipped = load_scaled_portraits(
                 face_files, self._face_dir, self._face_base_dir, self.sx, self.sy
             )
+            same_name_peers = find_same_name_servants(servant, catalog)
             confusable_peers = find_confusable_servants(servant, catalog)
-            competitor_files = []
-            for peer in confusable_peers:
-                peer_owned, _ = collect_unique_servant_face_files(
-                    peer, self._face_dir, self._face_base_dir, catalog=catalog
-                )
-                competitor_files.extend(peer_owned)
-            competitor_files = list(dict.fromkeys(competitor_files))
-            competitor_templates, _ = load_scaled_portraits(
-                competitor_files, self._face_dir, self._face_base_dir, self.sx, self.sy
-            )
             report.template_load_ms = round((time.perf_counter() - t_load) * 1000.0, 3)
             report.templates_loaded = len(templates)
             report.templates_skipped = skipped
@@ -661,6 +721,28 @@ class SkillServantSelector:
                 report.reason = f"未找到可读取的唯一归属头像模板: {servant['id']}({servant['name']})"
                 return self._finish(report, started_at)
 
+            competitor_cache = {"loaded": False, "templates": ()}
+
+            def get_competitors():
+                if not competitor_cache["loaded"]:
+                    t_c = time.perf_counter()
+                    comp_files = []
+                    for peer in confusable_peers:
+                        peer_owned, _ = collect_unique_servant_face_files(
+                            peer, self._face_dir, self._face_base_dir, catalog=catalog
+                        )
+                        comp_files.extend(peer_owned)
+                    comp_files = list(dict.fromkeys(comp_files))
+                    comp_tpls, _ = load_scaled_portraits(
+                        comp_files, self._face_dir, self._face_base_dir, self.sx, self.sy
+                    )
+                    report.template_load_ms = round(
+                        report.template_load_ms + (time.perf_counter() - t_c) * 1000.0, 3
+                    )
+                    competitor_cache["templates"] = comp_tpls
+                    competitor_cache["loaded"] = True
+                return competitor_cache["templates"]
+
             # 5. Bounded single-direction scan with same-frame and cross-page ambiguity rejection.
             tracker = ListScrollTracker(roi=config.list_roi, allow_reverse=False)
             unique_hit = None
@@ -668,6 +750,8 @@ class SkillServantSelector:
             last_hit_image = None
             last_hit_rec = None
             last_hit_scroll_depth = None
+            last_hit_frame_idx = None
+            continuity_broken = False
             prev_frame = None
             scroll_depth = 0
             reached_bottom = False
@@ -726,9 +810,12 @@ class SkillServantSelector:
                     )
                     self._recognition_ms += (time.perf_counter() - t_match) * 1000.0
 
-                    kept, peer_ambiguous, peer_reason = self._disambiguate_candidates(
-                        frame, result.candidates, confusable_peers, competitor_templates, config
-                    )
+                    if result.candidates and confusable_peers:
+                        kept, peer_ambiguous, peer_reason = self._disambiguate_candidates(
+                            frame, result.candidates, confusable_peers, get_competitors(), config
+                        )
+                    else:
+                        kept, peer_ambiguous, peer_reason = list(result.candidates), False, ""
                     if peer_ambiguous:
                         report.status = "ambiguous"
                         report.reason = f"第 {scroll_depth + 1} 页：{peer_reason}"
@@ -753,7 +840,12 @@ class SkillServantSelector:
                             )
                         return self._finish(report, started_at)
 
-                    if len(kept) == 1:
+                    if len(kept) == 0:
+                        if unique_hit is not None:
+                            # Target left the viewport on a real non-identical frame;
+                            # any future hit cannot be merged as a continuous overlap.
+                            continuity_broken = True
+                    elif len(kept) == 1:
                         cand = kept[0]
                         is_current = self._is_already_selected(frame, cand)
                         rec = CandidateRecord(
@@ -767,10 +859,17 @@ class SkillServantSelector:
                             last_hit_rec = rec
                             last_hit_image = frame
                             last_hit_scroll_depth = scroll_depth
+                            last_hit_frame_idx = page_index
                             report.candidates_seen.append(rec)
+                        elif continuity_broken or page_index != last_hit_frame_idx + 1:
+                            report.candidates_seen.append(rec)
+                            report.status = "ambiguous"
+                            report.reason = (
+                                f"跨页检测到多个疑似副本（第 {report.candidates_seen[0].page + 1} 页与"
+                                f"第 {scroll_depth + 1} 页，期间存在无目标断链），已拒绝选择"
+                            )
+                            return self._finish(report, started_at)
                         elif tracker.stable > 0 and last_hit_scroll_depth == scroll_depth:
-                            # Static frame with a minor local refresh: allow only if the single
-                            # candidate stays at the exact same slot.
                             same_slot = (
                                 abs(cand.x - last_hit_rec.x) <= max(12, self._px(24))
                                 and abs(cand.y - last_hit_rec.y) <= max(12, self._py(28))
@@ -778,6 +877,7 @@ class SkillServantSelector:
                             if same_slot:
                                 last_hit_rec = rec
                                 last_hit_image = frame
+                                last_hit_frame_idx = page_index
                                 unique_is_current = unique_is_current or is_current
                             else:
                                 report.candidates_seen.append(rec)
@@ -789,10 +889,10 @@ class SkillServantSelector:
                             and scroll_depth == last_hit_scroll_depth + 1
                             and self._same_card_after_scroll(last_hit_image, frame, last_hit_rec, cand, config)
                         ):
-                            # Strictly adjacent scroll frame with verified continuous upward shift.
                             last_hit_rec = rec
                             last_hit_image = frame
                             last_hit_scroll_depth = scroll_depth
+                            last_hit_frame_idx = page_index
                             unique_is_current = unique_is_current or is_current
                         else:
                             report.candidates_seen.append(rec)
@@ -802,6 +902,9 @@ class SkillServantSelector:
                                 f"第 {scroll_depth + 1} 页，不满足相邻连续重叠条件），已拒绝选择"
                             )
                             return self._finish(report, started_at)
+                elif unique_hit is not None and not continuity_broken and page_index == last_hit_frame_idx + 1:
+                    # Pixel-identical frame keeps continuity at the same frame.
+                    last_hit_frame_idx = page_index
 
                 prev_frame = frame
                 if reached_bottom or page_index + 1 >= config.max_pages:
@@ -832,20 +935,16 @@ class SkillServantSelector:
                 )
                 return self._finish(report, started_at)
 
-            if unique_is_current:
-                self._select_and_verify(servant, unique_hit, True, config, report)
-                return self._finish(report, started_at)
-
-            # Scroll back to the page containing the unique candidate and re-verify before clicking.
+            # Both selected and already_selected branches share the same pre-action recheck.
             if not self._scroll_to_page(last_hit_scroll_depth, scroll_depth, config, report):
                 report.status = "stopped" if self._stopping() else "error"
-                report.reason = "任务已取消" if self._stopping() else "返回唯一候选所在页失败，未点击任何卡片"
+                report.reason = "任务已取消" if self._stopping() else "返回唯一候选所在页失败，未执行选人操作"
                 return self._finish(report, started_at)
 
             confirm_frame = self._shot()
             if confirm_frame is None or self._stopping():
                 report.status = "stopped" if self._stopping() else "error"
-                report.reason = "任务已取消" if self._stopping() else "点击前复核截图失败"
+                report.reason = "任务已取消" if self._stopping() else "操作前复核截图失败"
                 return self._finish(report, started_at)
             is_list = self._is_skill_list(confirm_frame)
             if self._stopping():
@@ -853,7 +952,7 @@ class SkillServantSelector:
                 return self._finish(report, started_at)
             if not is_list:
                 report.status = "wrong_page"
-                report.reason = "点击前复核发现页面变化或遮挡，未点击任何卡片"
+                report.reason = "操作前复核发现页面变化或遮挡，未执行选人操作"
                 return self._finish(report, started_at)
             t_recheck = time.perf_counter()
             recheck = find_portrait_candidates(
@@ -867,16 +966,37 @@ class SkillServantSelector:
                 min_score_margin=config.min_score_margin,
             )
             self._recognition_ms += (time.perf_counter() - t_recheck) * 1000.0
-            recheck_kept, recheck_peer_ambiguous, recheck_peer_reason = self._disambiguate_candidates(
-                confirm_frame, recheck.candidates, confusable_peers, competitor_templates, config
-            )
+            if recheck.candidates and confusable_peers:
+                recheck_kept, recheck_peer_ambiguous, recheck_peer_reason = self._disambiguate_candidates(
+                    confirm_frame, recheck.candidates, confusable_peers, get_competitors(), config
+                )
+            else:
+                recheck_kept, recheck_peer_ambiguous, recheck_peer_reason = list(recheck.candidates), False, ""
             if recheck_peer_ambiguous or len(recheck_kept) != 1 or recheck.ambiguous_similarity:
                 report.status = "ambiguous"
-                report.reason = recheck_peer_reason or "返回候选页后未能唯一复核目标位置，已取消点击"
+                report.reason = recheck_peer_reason or "操作前未能唯一复核目标位置，已取消操作"
                 return self._finish(report, started_at)
             target = recheck_kept[0]
+            if last_hit_scroll_depth == scroll_depth:
+                same_slot = (
+                    abs(target.x - last_hit_rec.x) <= max(12, self._px(24))
+                    and abs(target.y - last_hit_rec.y) <= max(12, self._py(28))
+                )
+                if not same_slot:
+                    report.status = "ambiguous"
+                    report.reason = (
+                        f"未翻页情况下候选位置发生突变 ({last_hit_rec.x},{last_hit_rec.y}) → "
+                        f"({target.x},{target.y})，已取消操作"
+                    )
+                    return self._finish(report, started_at)
+            target_is_current = self._is_already_selected(confirm_frame, target)
+            if unique_is_current and not target_is_current:
+                report.status = "ambiguous"
+                report.reason = "原已选候选在操作前复核时失去已选标志，已取消关闭列表"
+                return self._finish(report, started_at)
             self._select_and_verify(
-                servant, target, self._is_already_selected(confirm_frame, target), config, report
+                servant, target, target_is_current, config, report,
+                templates=templates, same_name_peers=same_name_peers, get_competitors=get_competitors,
             )
             return self._finish(report, started_at)
 

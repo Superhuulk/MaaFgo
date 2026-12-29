@@ -146,11 +146,25 @@ def default_servant_list_path():
     return os.path.join(os.path.dirname(os.path.abspath(__file__)), "servant_list.json")
 
 
+def default_lookalikes_path():
+    return os.path.join(os.path.dirname(os.path.abspath(__file__)), "servant_lookalikes.json")
+
+
 def load_servant_catalog(path=None):
     """Load the upstream servant_list.json catalog."""
     target = path or default_servant_list_path()
     with open(target, encoding="utf-8") as f:
         return json.load(f)
+
+
+def load_servant_lookalikes(path=None):
+    """Load precomputed visual lookalike map (servant_id -> [peer_ids])."""
+    target = path or default_lookalikes_path()
+    if not os.path.isfile(target):
+        return {}
+    with open(target, encoding="utf-8") as f:
+        data = json.load(f)
+    return data.get("lookalikes") or {}
 
 
 def resolve_servant(servant_id, *, catalog=None, path=None):
@@ -232,11 +246,35 @@ def _norm_compare_name(value):
     return re.sub(r"[\s·・･•.．\[\]【】〔〕()（）\-－—–−ー]", "", unicodedata.normalize("NFKC", str(value or ""))).lower()
 
 
-def find_confusable_servants(servant, catalog):
+def find_same_name_servants(servant, catalog):
+    """Return other catalog entries sharing the same normalized CN/JP/card name."""
+    sid = str(servant.get("id", "")).strip()
+    names = {
+        _norm_compare_name(n)
+        for n in (servant.get("name"), servant.get("name_jp"), servant.get("card_name"))
+        if n
+    }
+    peers = []
+    for other in (catalog or {}).get("servants") or []:
+        oid = str(other.get("id", "")).strip()
+        if not oid or oid == sid:
+            continue
+        other_names = {
+            _norm_compare_name(n)
+            for n in (other.get("name"), other.get("name_jp"), other.get("card_name"))
+            if n
+        }
+        if names & other_names:
+            peers.append(other)
+    return peers
+
+
+def find_confusable_servants(servant, catalog, *, lookalikes=None):
     """Return the small subset of other catalog entries confusable with servant.
 
     Includes servants sharing the same normalized CN/JP name, colliding aliases,
-    or shared declared image filenames. Never scans unrelated servants.
+    shared declared image filenames, and precomputed visually similar servants
+    from servant_lookalikes.json. Never scans unrelated servants.
     """
     sid = str(servant.get("id", "")).strip()
     names = {
@@ -246,6 +284,8 @@ def find_confusable_servants(servant, catalog):
     }
     aliases = {str(a) for a in (servant.get("aliases") or [])}
     images = set(servant.get("images") or [])
+    visual_map = load_servant_lookalikes() if lookalikes is None else lookalikes
+    visual_ids = {str(pid) for pid in (visual_map.get(sid) or ())}
     peers = []
     for other in (catalog or {}).get("servants") or []:
         oid = str(other.get("id", "")).strip()
@@ -263,6 +303,7 @@ def find_confusable_servants(servant, catalog):
             or (oid in aliases)
             or (sid in other_aliases)
             or bool(images & other_images)
+            or (oid in visual_ids)
         ):
             peers.append(other)
     return peers
@@ -467,21 +508,28 @@ def find_portrait_candidates(
                 runner_ups.append((m_ru, m_floor))
             if len(m_above) == 1 and m_ru >= m_floor and (m_above[0].score - m_ru) < min_score_margin:
                 ambiguous_similarity = True
-        else:
-            p_floor = plain_threshold - min_score_margin if runner_up_floor is None else min(runner_up_floor, plain_threshold)
-            p_above, p_best, p_tpl, p_ru = _search_pass(
-                region, ox, oy, square_tpls,
-                masked=False, threshold=plain_threshold, runner_up_floor=p_floor,
-                radius_x=radius_x, radius_y=radius_y,
-            )
-            if p_best > best_score:
-                best_score, best_template = p_best, p_tpl
-            if p_above:
-                all_above.extend(p_above)
-                if p_ru >= 0:
-                    runner_ups.append((p_ru, p_floor))
-                if len(p_above) == 1 and p_ru >= p_floor and (p_above[0].score - p_ru) < min_score_margin:
-                    ambiguous_similarity = True
+        # Early-exit is only valid for rejection (>= 2 distinct cards already confirmed).
+        # Otherwise also run the complementary plain pass so a second scaled/occluded
+        # square card is never hidden by the first masked hit.
+        if len(m_above) >= 2:
+            merged = tuple(_cluster_peaks(all_above, radius_x, radius_y))
+            runner_up = max((score for score, _ in runner_ups), default=-1.0)
+            return PortraitSearchResult(merged, best_score, best_template, runner_up, ambiguous_similarity)
+
+        p_floor = plain_threshold - min_score_margin if runner_up_floor is None else min(runner_up_floor, plain_threshold)
+        p_above, p_best, p_tpl, p_ru = _search_pass(
+            region, ox, oy, square_tpls,
+            masked=False, threshold=plain_threshold, runner_up_floor=p_floor,
+            radius_x=radius_x, radius_y=radius_y,
+        )
+        if p_best > best_score:
+            best_score, best_template = p_best, p_tpl
+        if p_above:
+            all_above.extend(p_above)
+            if p_ru >= 0:
+                runner_ups.append((p_ru, p_floor))
+            if len(p_above) == 1 and p_ru >= p_floor and (p_above[0].score - p_ru) < min_score_margin:
+                ambiguous_similarity = True
 
     if partial_tpls:
         p_floor = plain_threshold - min_score_margin if runner_up_floor is None else min(runner_up_floor, plain_threshold)

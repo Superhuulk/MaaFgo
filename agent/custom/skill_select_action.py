@@ -782,6 +782,15 @@ class SkillServantSelector:
             report.collection_no = servant.get("collection_no")
             report.servant_name = servant.get("name", "")
 
+            # 0. Fail closed before any screenshot, hit-count reset, or network-retry wait
+            # if list layout or top-of-list guard is not calibrated.
+            top_node = self._context.get_node_data(LIST_TOP_NODE) or {}
+            calibrated, cal_reason = is_list_layout_calibrated(list_node, top_node)
+            if not calibrated:
+                report.status = "ambiguous"
+                report.reason = cal_reason
+                return self._finish(report, started_at)
+
             # Clear stale retry counters from previous runs on the same AgentServer.
             for node_name in ("搓丸子网络-重试", NETWORK_EXHAUSTED_NODE):
                 self._context.clear_hit_count(node_name)
@@ -789,14 +798,6 @@ class SkillServantSelector:
             # 1. Verify active skill servant selection page before loading/filtering/clicking.
             image = self._wait_for_skill_list(config, report)
             if image is None:
-                return self._finish(report, started_at)
-
-            # 1b. Require calibrated list layout and real top-of-list guard before any action.
-            top_node = self._context.get_node_data(LIST_TOP_NODE) or {}
-            calibrated, cal_reason = is_list_layout_calibrated(list_node, top_node)
-            if not calibrated:
-                report.status = "ambiguous"
-                report.reason = cal_reason
                 return self._finish(report, started_at)
 
             # 2. Optional class/rarity filter (opt-in until CN skill list filter UI is verified).
@@ -840,6 +841,7 @@ class SkillServantSelector:
                 )
                 return self._finish(report, started_at)
             image = top_img
+            reused_verified_frame = True
 
             # 4. Load ONLY target servant's uniquely owned face templates.
             # Competitor templates (small same-name / alias / precomputed lookalike set)
@@ -901,25 +903,32 @@ class SkillServantSelector:
                 if self._stopping():
                     report.status, report.reason = "stopped", "任务已取消"
                     return self._finish(report, started_at)
+                retries_before = self._context.get_hit_count("搓丸子网络-重试")
                 self._run_step("搓丸子网络-等待恢复", "搓丸子网络-界面无通信弹窗")
                 if self._stopping():
                     report.status, report.reason = "stopped", "任务已取消"
                     return self._finish(report, started_at)
+                if self._context.get_hit_count("搓丸子网络-重试") != retries_before:
+                    image = None
+                    reused_verified_frame = False
 
-                frame = image if (page_index == 0 and image is not None) else self._shot()
+                reusing = page_index == 0 and image is not None
+                frame = image if reusing else self._shot()
                 image = None
                 if frame is None:
                     report.status = "stopped" if self._stopping() else "error"
                     report.reason = "任务已取消" if self._stopping() else "翻页过程中截图失败"
                     return self._finish(report, started_at)
-                is_list = self._is_skill_list(frame)
-                if self._stopping():
-                    report.status, report.reason = "stopped", "任务已取消"
-                    return self._finish(report, started_at)
-                if not is_list:
-                    report.status = "wrong_page"
-                    report.reason = "查找期间页面发生切换或被遮挡，已停止"
-                    return self._finish(report, started_at)
+                if not (reusing and reused_verified_frame):
+                    is_list = self._is_skill_list(frame)
+                    if self._stopping():
+                        report.status, report.reason = "stopped", "任务已取消"
+                        return self._finish(report, started_at)
+                    if not is_list:
+                        report.status = "wrong_page"
+                        report.reason = "查找期间页面发生切换或被遮挡，已停止"
+                        return self._finish(report, started_at)
+                reused_verified_frame = False
 
                 pixel_identical = (
                     prev_frame is not None

@@ -1,0 +1,814 @@
+# -*- coding: utf-8 -*-
+"""F1 active-skill servant selection validator (structurally zero-consumption).
+
+Only locates, selects, and verifies a target servant starting from the active
+skill enhancement servant list. Never imports or invokes skill upgrades,
+confirmations, material selection, feeding, or QP-consuming nodes.
+"""
+from dataclasses import dataclass, field
+import os
+import time
+import traceback
+
+import cv2
+import numpy as np
+from maa.agent.agent_server import AgentServer
+from maa.custom_action import CustomAction
+from maa.context import Context
+
+import mfaalog
+from resource_package import resolve_resource_package
+from servant_identity import (
+    CLASS_TEMPLATE_MAP,
+    DEFAULT_FACE_THRESHOLD,
+    DEFAULT_MASKED_FACE_THRESHOLD,
+    DEFAULT_SERVANT_LIST_ROI,
+    ListScrollTracker,
+    SERVANT_FACE_DIR,
+    collect_servant_face_files,
+    find_portrait_candidates,
+    load_scaled_portraits,
+    load_servant_catalog,
+    norm_img,
+    resolve_resource_subdir,
+    resolve_servant,
+    servant_name_patterns,
+)
+
+# Structural allowlist of node prefixes permitted for F1 execution.
+# None of these nodes lead to skill upgrade, confirmation, material selection, or QP consumption.
+ALLOWED_NODE_NAMES = frozenset({
+    "技能选人-列表回顶",
+    "技能选人-列表下滑",
+    "技能选人-列表上滑",
+    "技能选人-点击候选",
+    "技能选人-关闭列表",
+    "技能选人-打开从者资料",
+    "技能选人-关闭从者资料",
+    "搓丸子网络-等待恢复",
+    "强化从者-筛选准备",
+})
+
+LIST_READY_NODE = "技能选人-选人列表就绪"
+DETAIL_READY_NODE = "技能选人-详情页就绪"
+SERVANT_COUNT_NODE = "技能选人-持有从者标志"
+WRONG_PAGE_NODE = "技能选人-误入其他页标志"
+CARD_NAME_NODE = "技能选人-已选从者名称"
+PROFILE_NAME_NODE = "搓丸子-资料从者名称"
+ALREADY_SELECTED_NODE = "搓丸子-候选已是当前从者"
+NETWORK_EXHAUSTED_NODE = "搓丸子网络-重试耗尽"
+
+MAX_ALLOWED_PAGES = 80
+DEFAULT_MAX_PAGES = 12
+DEFAULT_ENTRY_TIMEOUT_S = 10.0
+DEFAULT_DETAIL_TIMEOUT_S = 10.0
+DEFAULT_POLL_INTERVAL_S = 0.25
+MAX_ENTRY_CHECKS = 12
+
+
+@dataclass(frozen=True)
+class SkillSelectConfig:
+    servant_id: str
+    apply_filter: bool = False
+    reset_to_top: bool = True
+    verify_cross_page_duplicates: bool = True
+    max_pages: int = DEFAULT_MAX_PAGES
+    entry_timeout_s: float = DEFAULT_ENTRY_TIMEOUT_S
+    detail_timeout_s: float = DEFAULT_DETAIL_TIMEOUT_S
+    plain_threshold: float = DEFAULT_FACE_THRESHOLD
+    masked_threshold: float = DEFAULT_MASKED_FACE_THRESHOLD
+    min_score_margin: float = 0.05
+    list_roi: tuple[int, int, int, int] = DEFAULT_SERVANT_LIST_ROI
+
+
+@dataclass
+class CandidateRecord:
+    page: int
+    score: float
+    x: int
+    y: int
+    template: str
+    masked: bool
+    is_current: bool = False
+
+
+@dataclass
+class SelectionReport:
+    status: str
+    reason: str
+    servant_id: str = ""
+    collection_no: int | None = None
+    servant_name: str = ""
+    templates_loaded: int = 0
+    templates_skipped: int = 0
+    template_load_ms: float = 0.0
+    screenshots: int = 0
+    pages_scanned: int = 0
+    swipes: int = 0
+    candidate_clicks: int = 0
+    candidates_seen: list[CandidateRecord] = field(default_factory=list)
+    identity_verified: bool = False
+    identity_source: str | None = None
+    elapsed_ms: float = 0.0
+    recognition_ms: float = 0.0
+    model_calls: int = 0
+    image_uploads: int = 0
+
+    @property
+    def succeeded(self):
+        return self.status in ("selected", "already_selected")
+
+
+def _parse_bool(value, default=False):
+    if value is None:
+        return default
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, str):
+        lowered = value.strip().lower()
+        if lowered in ("true", "1", "yes", "on"):
+            return True
+        if lowered in ("false", "0", "no", "off"):
+            return False
+    raise ValueError(f"非法布尔配置值: {value!r}")
+
+
+def parse_skill_select_config(attach, *, list_roi=None):
+    """Validate F1 attach configuration strictly."""
+    raw_id = attach.get("servant_id")
+    sid = str(raw_id or "").strip()
+    if not sid or not sid.isdigit():
+        raise ValueError(f"servant_id 必须为明确的从者内部数字 ID，当前为 {raw_id!r}")
+    max_pages = attach.get("max_pages", DEFAULT_MAX_PAGES)
+    if isinstance(max_pages, bool) or not isinstance(max_pages, int):
+        try:
+            max_pages = int(str(max_pages).strip())
+        except (TypeError, ValueError):
+            raise ValueError(f"max_pages 必须为整数，当前为 {attach.get('max_pages')!r}") from None
+    if not 1 <= max_pages <= MAX_ALLOWED_PAGES:
+        raise ValueError(f"max_pages 须在 1..{MAX_ALLOWED_PAGES} 范围内，当前为 {max_pages}")
+    roi = attach.get("list_roi") or list_roi or DEFAULT_SERVANT_LIST_ROI
+    if not isinstance(roi, (list, tuple)) or len(roi) != 4:
+        raise ValueError(f"list_roi 必须为 4 元坐标 [x, y, w, h]，当前为 {roi!r}")
+    roi_tuple = tuple(int(v) for v in roi)
+    if roi_tuple[2] <= 0 or roi_tuple[3] <= 0:
+        raise ValueError(f"list_roi 宽高必须大于 0，当前为 {roi_tuple!r}")
+    return SkillSelectConfig(
+        servant_id=sid,
+        apply_filter=_parse_bool(attach.get("apply_filter"), False),
+        reset_to_top=_parse_bool(attach.get("reset_to_top"), True),
+        verify_cross_page_duplicates=_parse_bool(attach.get("verify_cross_page_duplicates"), True),
+        max_pages=max_pages,
+        entry_timeout_s=float(attach.get("entry_timeout_s", DEFAULT_ENTRY_TIMEOUT_S)),
+        detail_timeout_s=float(attach.get("detail_timeout_s", DEFAULT_DETAIL_TIMEOUT_S)),
+        plain_threshold=float(attach.get("plain_threshold", DEFAULT_FACE_THRESHOLD)),
+        masked_threshold=float(attach.get("masked_threshold", DEFAULT_MASKED_FACE_THRESHOLD)),
+        min_score_margin=float(attach.get("min_score_margin", 0.05)),
+        list_roi=roi_tuple,
+    )
+
+
+def estimate_vertical_scroll(prev_img, curr_img, roi, sx=1.0, sy=1.0, *, min_score=0.85):
+    """Estimate upward content displacement (dy > 0) after scrolling down one step.
+
+    Returns (dy_px, min_match_score) when two horizontal texture strips agree on
+    shift, else None. Used only to avoid double-counting the same card visible in
+    overlapping list rows across adjacent scroll frames.
+    """
+    if prev_img is None or curr_img is None or prev_img.shape != curr_img.shape:
+        return None
+    h, w = prev_img.shape[:2]
+    x, y, rw, rh = roi
+    x0 = max(0, int(round(x * sx)))
+    y0 = max(0, int(round(y * sy)))
+    x1 = min(w, int(round((x + rw) * sx)))
+    y1 = min(h, int(round((y + rh) * sy)))
+    strip_h = max(16, int(round(48 * sy)))
+    if (x1 - x0) < 64 or (y1 - y0) < strip_h * 3:
+        return None
+    margin_x = max(2, int(round(8 * sx)))
+    shifts = []
+    scores = []
+    for frac in (0.55, 0.78):
+        sy0 = y0 + int((y1 - y0 - strip_h) * frac)
+        strip = prev_img[sy0:sy0 + strip_h, x0 + margin_x:x1 - margin_x]
+        if strip.size == 0 or float(strip.std()) < 8.0:
+            return None
+        search_area = curr_img[y0:y1, x0:x1]
+        res = cv2.matchTemplate(search_area, strip, cv2.TM_CCOEFF_NORMED)
+        _, max_val, _, (best_x, best_y) = cv2.minMaxLoc(res)
+        if max_val < min_score or abs(best_x - margin_x) > margin_x:
+            return None
+        actual_y = y0 + best_y
+        dy = sy0 - actual_y
+        if dy <= 0:
+            return None
+        shifts.append(dy)
+        scores.append(float(max_val))
+    if abs(shifts[0] - shifts[1]) > max(4, int(round(12 * sy))):
+        return None
+    return int(round((shifts[0] + shifts[1]) / 2.0)), min(scores)
+
+
+class SkillServantSelector:
+    """Bounded, read-only-first, zero-consumption servant selector for active skill page."""
+
+    def __init__(self, context, controller=None, *, catalog=None, face_dir=None, face_base_dir=None):
+        self._context = context
+        self._controller = controller if controller is not None else context.tasker.controller
+        self._catalog = catalog
+        self._face_dir = face_dir
+        self._face_base_dir = face_base_dir
+        self.sx = 1.0
+        self.sy = 1.0
+        self._screenshots = 0
+        self._recognition_ms = 0.0
+
+    def _stopping(self):
+        return bool(self._context.tasker.stopping)
+
+    def _shot(self):
+        if self._stopping():
+            return None
+        raw = self._controller.post_screencap().wait().get()
+        self._screenshots += 1
+        return norm_img(raw)
+
+    def _reco(self, node, image, override=None):
+        if image is None or self._stopping():
+            return None
+        t0 = time.perf_counter()
+        result = self._context.run_recognition(node, image, pipeline_override=override or {})
+        self._recognition_ms += (time.perf_counter() - t0) * 1000.0
+        return result if (result and result.hit) else None
+
+    def _run_step(self, entry, terminal, *, reset=(), override=None):
+        if entry not in ALLOWED_NODE_NAMES:
+            raise RuntimeError(f"拒绝调用未列入 F1 白名单的节点: {entry}")
+        if self._stopping():
+            return False
+        for name in reset:
+            self._context.clear_hit_count(name)
+        detail = self._context.run_task(entry, pipeline_override=override or {})
+        if self._stopping() or self._context.get_hit_count(NETWORK_EXHAUSTED_NODE) > 0:
+            return False
+        return bool(
+            detail is not None
+            and detail.status.succeeded
+            and any(step.name == terminal and step.completed for step in detail.nodes)
+        )
+
+    def _init_dirs(self):
+        if self._face_dir is not None or self._face_base_dir is not None:
+            self._face_dir = self._face_dir or self._face_base_dir
+            self._face_base_dir = self._face_base_dir or self._face_dir
+            return
+        layer = resolve_resource_package(self._context, caller="技能选人验证")
+        self._face_base_dir = resolve_resource_subdir("base", SERVANT_FACE_DIR) or ""
+        self._face_dir = resolve_resource_subdir(layer, SERVANT_FACE_DIR) or self._face_base_dir
+
+    def _update_scale(self, image):
+        if image is not None and image.shape[0] > 0 and image.shape[1] > 0:
+            self.sx = image.shape[1] / 1280.0
+            self.sy = image.shape[0] / 720.0
+
+    def _px(self, x):
+        return int(round(x * self.sx))
+
+    def _py(self, y):
+        return int(round(y * self.sy))
+
+    def _build_filter_override(self, servant):
+        class_name = CLASS_TEMPLATE_MAP.get(servant.get("class"))
+        if not class_name:
+            raise ValueError(f"从者 {servant.get('id')} 的职介 {servant.get('class')!r} 暂无筛选模板映射")
+        override = {
+            "强化从者-筛选职介": {
+                "recognition": {"param": {"template": f"强化从者/职介-{class_name}.png"}}
+            }
+        }
+        if str(servant.get("id")) == "800100":
+            # 玛修星级随剧情变化，不能按图鉴星级筛选。
+            override["强化从者-筛重置"] = {"next": ["强化从者-筛选职介"]}
+        elif int(servant.get("rarity") or 0) == 0:
+            override["强化从者-筛选星级"] = {
+                "recognition": {"type": "DirectHit"},
+                "action": {"type": "DoNothing"},
+            }
+        else:
+            override["强化从者-筛选星级"] = {
+                "recognition": {"param": {"template": f"整理礼物盒/{servant['rarity']}星未选中.png"}}
+            }
+        return override
+
+    def _finish(self, report, started_at):
+        report.screenshots = self._screenshots
+        report.recognition_ms = round(self._recognition_ms, 3)
+        report.elapsed_ms = round((time.perf_counter() - started_at) * 1000.0, 3)
+        return report
+
+    def _is_already_selected(self, image, candidate):
+        x, y = candidate.x, candidate.y
+        label_left = max(self._px(60), x - self._px(100))
+        label_top = min(self._py(610), y + self._py(30))
+        roi_h = min(self._py(110), max(0, image.shape[0] - label_top))
+        roi_w = min(self._px(200), max(0, image.shape[1] - label_left))
+        if roi_h <= 0 or roi_w <= 0:
+            return False
+        hit = self._reco(ALREADY_SELECTED_NODE, image, {
+            ALREADY_SELECTED_NODE: {"recognition": {"param": {"roi": [label_left, label_top, roi_w, roi_h]}}}
+        })
+        return hit is not None
+
+    def _is_skill_detail(self, image):
+        if image is None or self._stopping():
+            return False
+        if self._reco(WRONG_PAGE_NODE, image) or self._stopping():
+            return False
+        if self._reco(SERVANT_COUNT_NODE, image) or self._stopping():
+            return False
+        return bool(self._reco(DETAIL_READY_NODE, image))
+
+    def _is_skill_list(self, image):
+        if image is None or self._stopping():
+            return False
+        if self._reco(WRONG_PAGE_NODE, image) or self._stopping():
+            return False
+        return bool(self._reco(LIST_READY_NODE, image))
+
+    def _wait_for_skill_list(self, config, report):
+        """Confirm current screen is the active skill servant list before any action."""
+        deadline = time.monotonic() + config.entry_timeout_s
+        for attempt in range(MAX_ENTRY_CHECKS):
+            if self._stopping():
+                report.status, report.reason = "stopped", "任务已取消"
+                return None
+            image = self._shot()
+            if image is None:
+                if self._stopping():
+                    report.status, report.reason = "stopped", "任务已取消"
+                else:
+                    report.status, report.reason = "error", "无法获取游戏截图"
+                return None
+            if attempt == 0:
+                self._update_scale(image)
+            # Fail fast on known wrong pages (ordinary servant enhancement, append skill, CE enhancement).
+            if self._reco(WRONG_PAGE_NODE, image):
+                report.status = "wrong_page"
+                report.reason = "当前处于非主动技能强化页面（例如普通从者强化/追加技能强化/礼装强化），已拒绝操作"
+                return None
+            if self._stopping():
+                report.status, report.reason = "stopped", "任务已取消"
+                return None
+            if self._reco(LIST_READY_NODE, image):
+                return image
+            if self._stopping():
+                report.status, report.reason = "stopped", "任务已取消"
+                return None
+            if self._is_skill_detail(image):
+                report.status = "wrong_page"
+                report.reason = "当前处于技能详情页而非选人列表；F1 要求从主动技能选人列表开始，不自动沿用当前从者"
+                return None
+            if self._stopping():
+                report.status, report.reason = "stopped", "任务已取消"
+                return None
+            if time.monotonic() >= deadline or attempt + 1 >= MAX_ENTRY_CHECKS:
+                break
+            self._run_step("搓丸子网络-等待恢复", "搓丸子网络-界面无通信弹窗")
+            if self._stopping():
+                report.status, report.reason = "stopped", "任务已取消"
+                return None
+            time.sleep(DEFAULT_POLL_INTERVAL_S)
+        report.status = "wrong_page"
+        report.reason = "未能确认当前页面为主动技能强化选人列表（可能被遮挡或页面不符），已停止"
+        return None
+
+    def _wait_for_detail_page(self, config):
+        deadline = time.monotonic() + config.detail_timeout_s
+        while not self._stopping():
+            image = self._shot()
+            if image is None or self._stopping():
+                return None
+            if self._reco(WRONG_PAGE_NODE, image) or self._stopping():
+                return None
+            if self._is_skill_detail(image):
+                return image
+            if time.monotonic() >= deadline:
+                return None
+            time.sleep(DEFAULT_POLL_INTERVAL_S)
+        return None
+
+    def _verify_identity(self, servant, config, report):
+        patterns_card = servant_name_patterns(servant, include_card_name=True)
+        patterns_profile = servant_name_patterns(servant, include_card_name=False)
+        if not patterns_profile:
+            report.status = "unverified_identity"
+            report.reason = "目标从者缺少中文/日文姓名，无法核验选中结果"
+            return False
+        detail_img = self._wait_for_detail_page(config)
+        if self._stopping():
+            report.status, report.reason = "stopped", "任务已取消"
+            return False
+        if detail_img is None:
+            report.status = "unverified_identity"
+            report.reason = "选人后未能确认进入主动技能详情页，无法核验目标身份"
+            return False
+        if self._reco(CARD_NAME_NODE, detail_img, {
+            CARD_NAME_NODE: {"recognition": {"param": {"expected": patterns_card}}}
+        }):
+            report.identity_verified = True
+            report.identity_source = "card_name"
+            return True
+
+        # 卡面小字不可读时回退资料页大字姓名；姓名不符时保留资料页现场并停止。
+        if not self._run_step(
+            "技能选人-打开从者资料", "技能选人-从者资料就绪",
+            reset=("技能选人-长按从者资料",),
+        ):
+            if self._stopping():
+                report.status, report.reason = "stopped", "任务已取消"
+            else:
+                report.status = "unverified_identity"
+                report.reason = "卡面姓名未命中且无法打开从者资料页进行复核"
+            return False
+        profile_img = self._shot()
+        if self._stopping():
+            report.status, report.reason = "stopped", "任务已取消"
+            return False
+        if profile_img is None or not self._reco(PROFILE_NAME_NODE, profile_img, {
+            PROFILE_NAME_NODE: {"recognition": {"param": {"expected": patterns_profile}}}
+        }):
+            report.status = "unverified_identity"
+            report.reason = f"资料页姓名未能确认目标为 {servant['name']}({servant['id']})，已保留现场停止"
+            return False
+        if not self._run_step(
+            "技能选人-关闭从者资料", "技能选人-从者资料已关闭",
+            reset=("技能选人-执行关闭从者资料", "技能选人-复核资料关闭按钮"),
+        ):
+            if self._stopping():
+                report.status, report.reason = "stopped", "任务已取消"
+            else:
+                report.status = "unverified_identity"
+                report.reason = "资料页已核对姓名，但未能确认关闭资料并返回主动技能详情页"
+            return False
+        report.identity_verified = True
+        report.identity_source = "profile_name"
+        return True
+
+    def _same_card_after_scroll(self, prev_img, curr_img, prev_rec, curr_cand, config):
+        shift = estimate_vertical_scroll(prev_img, curr_img, config.list_roi, self.sx, self.sy)
+        if shift is None:
+            return False
+        dy, _score = shift
+        dx_ok = abs(curr_cand.x - prev_rec.x) <= max(12, self._px(24))
+        dy_ok = abs((curr_cand.y + dy) - prev_rec.y) <= max(12, self._py(28))
+        return dx_ok and dy_ok
+
+    def _scroll_to_page(self, target_page, last_page, config, report):
+        """Navigate back to target_page after scanning forward to check duplicates."""
+        if last_page == target_page:
+            return True
+        if last_page > target_page:
+            steps = last_page - target_page
+            for _ in range(steps):
+                if not self._run_step("技能选人-列表上滑", "技能选人-列表上滑执行",
+                                      reset=("技能选人-列表上滑执行",)):
+                    return False
+                report.swipes += 1
+            return True
+        return False
+
+    def _select_and_verify(self, servant, unique_hit, is_current, config, report):
+        if is_current:
+            ok = self._run_step(
+                "技能选人-关闭列表", "技能选人-关闭列表执行",
+                reset=("技能选人-关闭列表执行",),
+            )
+            if not ok:
+                report.status = "stopped" if self._stopping() else "error"
+                report.reason = "任务已取消" if self._stopping() else "关闭选人列表以保留当前选中从者失败"
+                return False
+            if not self._verify_identity(servant, config, report):
+                return False
+            report.status = "already_selected"
+            report.reason = f"目标 {servant['name']}({servant['id']}) 已是当前选中从者，已保留选择并完成身份核验"
+            return True
+
+        ok = self._run_step(
+            "技能选人-点击候选", "技能选人-点击候选执行",
+            reset=("技能选人-点击候选执行",),
+            override={
+                "技能选人-点击候选执行": {
+                    "action": {"param": {"target": [unique_hit.x, unique_hit.y, 1, 1]}}
+                }
+            },
+        )
+        if not ok:
+            report.status = "stopped" if self._stopping() else "error"
+            report.reason = "任务已取消" if self._stopping() else "点击唯一候选失败"
+            return False
+        report.candidate_clicks += 1
+        if not self._verify_identity(servant, config, report):
+            return False
+        report.status = "selected"
+        report.reason = f"已唯一选中并核验 {servant['name']}({servant['id']})"
+        return True
+
+    def run_selection(self, attach):
+        started_at = time.perf_counter()
+        self._screenshots = 0
+        self._recognition_ms = 0.0
+        report = SelectionReport(status="error", reason="未开始")
+        try:
+            list_node = self._context.get_node_data(LIST_READY_NODE) or {}
+            default_roi = (list_node.get("attach") or {}).get("list_roi")
+            try:
+                config = parse_skill_select_config(attach, list_roi=default_roi)
+            except ValueError as exc:
+                report.status, report.reason = "invalid_target", str(exc)
+                return self._finish(report, started_at)
+            report.servant_id = config.servant_id
+
+            catalog = self._catalog if self._catalog is not None else load_servant_catalog()
+            servant = resolve_servant(config.servant_id, catalog=catalog)
+            if servant is None:
+                # 明确提示图鉴号与内部 ID 的区别，拒绝猜选。
+                by_col = [s for s in (catalog.get("servants") or [])
+                          if str(s.get("collection_no")) == config.servant_id]
+                if by_col:
+                    hint = f"；发现图鉴号={config.servant_id} 对应内部 ID={by_col[0]['id']}({by_col[0]['name']})，请显式传内部 ID"
+                else:
+                    hint = ""
+                report.status = "invalid_target"
+                report.reason = f"目录中未找到内部 ID={config.servant_id} 的从者{hint}"
+                return self._finish(report, started_at)
+            report.collection_no = servant.get("collection_no")
+            report.servant_name = servant.get("name", "")
+
+            # Clear stale retry counters from previous runs on the same AgentServer.
+            for node_name in ("搓丸子网络-重试", NETWORK_EXHAUSTED_NODE):
+                self._context.clear_hit_count(node_name)
+
+            # 1. Verify active skill servant selection page before loading/filtering/clicking.
+            image = self._wait_for_skill_list(config, report)
+            if image is None:
+                return self._finish(report, started_at)
+
+            # 2. Optional class/rarity filter (opt-in until CN skill list filter UI is verified).
+            if config.apply_filter:
+                try:
+                    filter_override = self._build_filter_override(servant)
+                except ValueError as exc:
+                    report.status, report.reason = "invalid_target", str(exc)
+                    return self._finish(report, started_at)
+                if not self._run_step(
+                    "强化从者-筛选准备", "强化从者-筛选完成",
+                    reset=("强化从者-已在强化从者-点击缩放按钮", "强化从者-删除活动筛选点击"),
+                    override=filter_override,
+                ):
+                    report.status = "stopped" if self._stopping() else "error"
+                    report.reason = "任务已取消" if self._stopping() else "技能列表筛选未确认完成，已停止"
+                    return self._finish(report, started_at)
+                image = None
+
+            # 3. Optional list reset to top before scanning.
+            if config.reset_to_top:
+                if not self._run_step("技能选人-列表回顶", "技能选人-列表回顶完成",
+                                      reset=("技能选人-列表回顶执行",)):
+                    report.status = "stopped" if self._stopping() else "error"
+                    report.reason = "任务已取消" if self._stopping() else "未能将技能选人列表复位到顶部，已停止"
+                    return self._finish(report, started_at)
+                image = None
+
+            # 4. Load ONLY target servant's face templates (CN override -> base fallback).
+            self._init_dirs()
+            t_load = time.perf_counter()
+            face_files = collect_servant_face_files(servant, self._face_dir, self._face_base_dir)
+            templates, skipped = load_scaled_portraits(
+                face_files, self._face_dir, self._face_base_dir, self.sx, self.sy
+            )
+            report.template_load_ms = round((time.perf_counter() - t_load) * 1000.0, 3)
+            report.templates_loaded = len(templates)
+            report.templates_skipped = skipped
+            if not templates:
+                report.status = "error"
+                report.reason = f"未找到可读取的头像模板: {servant['id']}({servant['name']})"
+                return self._finish(report, started_at)
+
+            # 5. Bounded single-direction scan with same-frame and cross-page ambiguity rejection.
+            tracker = ListScrollTracker(roi=config.list_roi, allow_reverse=False)
+            unique_hit = None
+            unique_is_current = False
+            last_hit_image = None
+            last_hit_rec = None
+            last_hit_scroll_depth = None
+            scroll_depth = 0
+            reached_bottom = False
+
+            for page_index in range(config.max_pages):
+                if self._stopping():
+                    report.status, report.reason = "stopped", "任务已取消"
+                    return self._finish(report, started_at)
+                self._run_step("搓丸子网络-等待恢复", "搓丸子网络-界面无通信弹窗")
+                if self._stopping():
+                    report.status, report.reason = "stopped", "任务已取消"
+                    return self._finish(report, started_at)
+
+                frame = image if (page_index == 0 and image is not None) else self._shot()
+                image = None
+                if frame is None:
+                    report.status = "stopped" if self._stopping() else "error"
+                    report.reason = "任务已取消" if self._stopping() else "翻页过程中截图失败"
+                    return self._finish(report, started_at)
+                is_list = self._is_skill_list(frame)
+                if self._stopping():
+                    report.status, report.reason = "stopped", "任务已取消"
+                    return self._finish(report, started_at)
+                if not is_list:
+                    report.status = "wrong_page"
+                    report.reason = "查找期间页面发生切换或被遮挡，已停止"
+                    return self._finish(report, started_at)
+
+                tracker.observe(frame)
+                if tracker.stable >= tracker.stable_limit:
+                    reached_bottom = True
+                    break
+
+                # If the list did not move after the previous swipe, do not re-match the
+                # same static frame (which would otherwise look like a duplicate copy).
+                if page_index > 0 and tracker.stable > 0:
+                    if page_index + 1 >= config.max_pages:
+                        break
+                    if not self._run_step("技能选人-列表下滑", "技能选人-列表下滑执行",
+                                          reset=("技能选人-列表下滑执行",)):
+                        report.status = "stopped" if self._stopping() else "error"
+                        report.reason = "任务已取消" if self._stopping() else "技能选人列表翻页失败"
+                        return self._finish(report, started_at)
+                    report.swipes += 1
+                    continue
+
+                if page_index > 0:
+                    scroll_depth += 1
+                report.pages_scanned += 1
+
+                t_match = time.perf_counter()
+                result = find_portrait_candidates(
+                    frame,
+                    templates,
+                    roi=config.list_roi,
+                    sx=self.sx,
+                    sy=self.sy,
+                    plain_threshold=config.plain_threshold,
+                    masked_threshold=config.masked_threshold,
+                    min_score_margin=config.min_score_margin,
+                )
+                self._recognition_ms += (time.perf_counter() - t_match) * 1000.0
+
+                if len(result.candidates) > 1 or result.ambiguous_similarity:
+                    for cand in result.candidates:
+                        report.candidates_seen.append(CandidateRecord(
+                            page=scroll_depth, score=round(cand.score, 4),
+                            x=cand.x, y=cand.y, template=cand.template, masked=cand.masked,
+                        ))
+                    report.status = "ambiguous"
+                    if len(result.candidates) > 1:
+                        report.reason = (
+                            f"第 {scroll_depth + 1} 页出现 {len(result.candidates)} 个命中候选"
+                            "（可能为多副本、同名或相似头像），已拒绝选择"
+                        )
+                    else:
+                        report.reason = (
+                            f"第 {scroll_depth + 1} 页最佳候选 ({result.best_score:.3f}) 与次佳候选 "
+                            f"({result.runner_up_score:.3f}) 分差不足 {config.min_score_margin:.2f}，已拒绝选择"
+                        )
+                    return self._finish(report, started_at)
+
+                if len(result.candidates) == 1:
+                    cand = result.candidates[0]
+                    is_current = self._is_already_selected(frame, cand)
+                    rec = CandidateRecord(
+                        page=scroll_depth, score=round(cand.score, 4),
+                        x=cand.x, y=cand.y, template=cand.template,
+                        masked=cand.masked, is_current=is_current,
+                    )
+                    if unique_hit is None:
+                        unique_hit = cand
+                        unique_is_current = is_current
+                        last_hit_rec = rec
+                        last_hit_image = frame
+                        last_hit_scroll_depth = scroll_depth
+                        report.candidates_seen.append(rec)
+                        if not config.verify_cross_page_duplicates:
+                            self._select_and_verify(servant, unique_hit, unique_is_current, config, report)
+                            return self._finish(report, started_at)
+                    else:
+                        if self._same_card_after_scroll(last_hit_image, frame, last_hit_rec, cand, config):
+                            last_hit_rec = rec
+                            last_hit_image = frame
+                            last_hit_scroll_depth = scroll_depth
+                            unique_is_current = unique_is_current or is_current
+                        else:
+                            report.candidates_seen.append(rec)
+                            report.status = "ambiguous"
+                            report.reason = (
+                                f"跨页检测到多个疑似副本（第 {report.candidates_seen[0].page + 1} 页与"
+                                f"第 {scroll_depth + 1} 页），已拒绝选择"
+                            )
+                            return self._finish(report, started_at)
+
+                if page_index + 1 >= config.max_pages:
+                    break
+                if not self._run_step("技能选人-列表下滑", "技能选人-列表下滑执行",
+                                      reset=("技能选人-列表下滑执行",)):
+                    report.status = "stopped" if self._stopping() else "error"
+                    report.reason = "任务已取消" if self._stopping() else "技能选人列表翻页失败"
+                    return self._finish(report, started_at)
+                report.swipes += 1
+
+            if unique_hit is None:
+                report.status = "not_found"
+                if reached_bottom:
+                    report.reason = f"已确认到达列表底部，未找到 {servant['name']}({servant['id']})"
+                else:
+                    report.reason = (
+                        f"已达最大翻页上限 ({config.max_pages} 页，未确认到底)，"
+                        f"未找到 {servant['name']}({servant['id']})"
+                    )
+                return self._finish(report, started_at)
+
+            if not reached_bottom:
+                report.status = "ambiguous"
+                report.reason = (
+                    f"虽在第 {report.candidates_seen[0].page + 1} 页命中候选，但达到最大翻页上限 "
+                    f"({config.max_pages} 页) 仍未确认列表底部，无法排除后续页存在多副本"
+                )
+                return self._finish(report, started_at)
+
+            if unique_is_current:
+                self._select_and_verify(servant, unique_hit, True, config, report)
+                return self._finish(report, started_at)
+
+            # Scroll back to the page containing the unique candidate and re-verify before clicking.
+            if not self._scroll_to_page(last_hit_scroll_depth, scroll_depth, config, report):
+                report.status = "stopped" if self._stopping() else "error"
+                report.reason = "任务已取消" if self._stopping() else "返回唯一候选所在页失败，未点击任何卡片"
+                return self._finish(report, started_at)
+
+            confirm_frame = self._shot()
+            if confirm_frame is None or self._stopping():
+                report.status = "stopped" if self._stopping() else "error"
+                report.reason = "任务已取消" if self._stopping() else "点击前复核截图失败"
+                return self._finish(report, started_at)
+            is_list = self._is_skill_list(confirm_frame)
+            if self._stopping():
+                report.status, report.reason = "stopped", "任务已取消"
+                return self._finish(report, started_at)
+            if not is_list:
+                report.status = "wrong_page"
+                report.reason = "点击前复核发现页面变化或遮挡，未点击任何卡片"
+                return self._finish(report, started_at)
+            recheck = find_portrait_candidates(
+                confirm_frame,
+                templates,
+                roi=config.list_roi,
+                sx=self.sx,
+                sy=self.sy,
+                plain_threshold=config.plain_threshold,
+                masked_threshold=config.masked_threshold,
+                min_score_margin=config.min_score_margin,
+            )
+            if len(recheck.candidates) != 1 or recheck.ambiguous_similarity:
+                report.status = "ambiguous"
+                report.reason = "返回候选页后未能唯一复核目标位置，已取消点击"
+                return self._finish(report, started_at)
+            target = recheck.candidates[0]
+            self._select_and_verify(
+                servant, target, self._is_already_selected(confirm_frame, target), config, report
+            )
+            return self._finish(report, started_at)
+
+        except Exception as exc:
+            report.status = "error"
+            report.reason = f"未预期异常: {exc}"
+            mfaalog.error(f"[技能选人] {report.reason}\n{traceback.format_exc()}")
+            return self._finish(report, started_at)
+
+
+@AgentServer.custom_action("verify_skill_servant_selection")
+class VerifySkillServantSelection(CustomAction):
+    """CustomAction wrapper for the isolated F1 validation pipeline."""
+
+    def run(self, context: Context, argv: CustomAction.RunArg) -> CustomAction.RunResult:
+        node = context.get_node_data(argv.node_name) or {}
+        attach = node.get("attach") or {}
+        selector = SkillServantSelector(context.clone())
+        report = selector.run_selection(attach)
+        mfaalog.info(
+            f"[技能选人] status={report.status} id={report.servant_id} "
+            f"tpl={report.templates_loaded} shots={report.screenshots} "
+            f"pages={report.pages_scanned} swipes={report.swipes} clicks={report.candidate_clicks} "
+            f"verified={report.identity_verified}({report.identity_source}) "
+            f"load={report.template_load_ms}ms reco={report.recognition_ms}ms total={report.elapsed_ms}ms "
+            f"model={report.model_calls} uploads={report.image_uploads} reason={report.reason}"
+        )
+        return CustomAction.RunResult(success=report.succeeded)

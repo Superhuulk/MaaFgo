@@ -1,0 +1,396 @@
+"""Unit tests for shared servant_identity helpers and F1 SkillServantSelector."""
+import ast
+from pathlib import Path
+import sys
+import tempfile
+from types import SimpleNamespace as NS
+import unittest
+from unittest.mock import Mock, patch
+
+import cv2
+import numpy as np
+from maa.agent.agent_server import AgentServer
+
+ROOT = Path(__file__).resolve().parents[2]
+CUSTOM_DIR = ROOT / "agent" / "custom"
+if str(CUSTOM_DIR) not in sys.path:
+    sys.path.insert(0, str(CUSTOM_DIR))
+
+import servant_identity as si
+
+with patch.object(AgentServer, "custom_action", lambda *args: lambda cls: cls):
+    import skill_select_action as ssa
+
+
+def _make_card(size=158, seed=1):
+    rng = np.random.default_rng(seed)
+    return rng.integers(0, 256, (size, size, 3), dtype=np.uint8)
+
+
+def _make_list_page(cards=(), *, bg_seed=0, bg_shift=0):
+    """Build a synthetic 1280x720 servant list frame with textured scrollable background."""
+    rng = np.random.default_rng(bg_seed)
+    # Use textured vertical bands so scroll-shift estimation works reliably on synthetic frames.
+    page = np.zeros((720, 1280, 3), dtype=np.uint8)
+    for y in range(170, 720, 20):
+        src_y = (y + bg_shift) % 1000
+        color = ((src_y * 37) % 180 + 20, (src_y * 53) % 180 + 20, (src_y * 71) % 180 + 20)
+        page[y:min(720, y + 20), 60:995] = color
+        noise = rng.integers(0, 15, (min(20, 720 - y), 935, 3), dtype=np.uint8)
+        page[y:min(720, y + 20), 60:995] = cv2.add(page[y:min(720, y + 20), 60:995], noise)
+    for x, y, img in cards:
+        h, w = img.shape[:2]
+        page[y:y + h, x:x + w] = img
+    return page
+
+
+def _detail_ok():
+    return NS(status=NS(succeeded=True), nodes=[NS(name="ok", completed=True)])
+
+
+class ServantIdentityTests(unittest.TestCase):
+    def test_exact_id_takes_priority_over_alias_and_never_matches_name(self):
+        catalog = si.load_servant_catalog()
+        # 1002100 is both a standalone entry and an alias of 1002000.
+        exact = si.resolve_servant("1002100", catalog=catalog)
+        self.assertIsNotNone(exact)
+        self.assertEqual(exact["id"], "1002100")
+        # Same-name same-class same-rarity pair: Hakuno Kishinami (2300700 vs 2300800).
+        s1 = si.resolve_servant("2300700", catalog=catalog)
+        s2 = si.resolve_servant("2300800", catalog=catalog)
+        self.assertEqual((s1["name"], s1["class"], s1["rarity"]), (s2["name"], s2["class"], s2["rarity"]))
+        self.assertNotEqual(s1["id"], s2["id"])
+        self.assertNotEqual(s1["collection_no"], s2["collection_no"])
+        # Name or collection_no must NOT resolve silently.
+        self.assertIsNone(si.resolve_servant("岸波白野", catalog=catalog))
+        self.assertIsNone(si.resolve_servant("424", catalog=catalog))
+
+    def test_on_demand_collection_loads_only_target_servant_templates(self):
+        catalog = si.load_servant_catalog()
+        bb = si.resolve_servant("2300100", catalog=catalog)
+        base_dir = str(ROOT / "assets/resource/base/image/servant_face")
+        cn_dir = str(ROOT / "assets/resource/cn/image/servant_face")
+        files = si.collect_servant_face_files(bb, cn_dir, base_dir)
+        self.assertGreater(len(files), 0)
+        self.assertTrue(all(name.startswith("servant_face/f_23001") for name in files))
+        templates, skipped = si.load_scaled_portraits(files, cn_dir, base_dir, 1.0, 1.0)
+        self.assertEqual(len(templates), len(files))
+        self.assertEqual(skipped, 0)
+
+    def test_cn_partial_override_works_without_scanning_other_servants(self):
+        base_dir = str(ROOT / "assets/resource/base/image/servant_face")
+        cn_dir = str(ROOT / "assets/resource/cn/image/servant_face")
+        # f_2006002.png is the existing non-square partial CN override (65x119).
+        servant = {"id": "200600", "images": ["f_2006002.png"]}
+        files = si.collect_servant_face_files(servant, cn_dir, base_dir)
+        self.assertIn("servant_face/f_2006002.png", files)
+        templates, _ = si.load_scaled_portraits(["servant_face/f_2006002.png"], cn_dir, base_dir)
+        self.assertEqual(templates[0][1].shape[:2], (65, 119))
+        page = _make_list_page([(120, 220, templates[0][1])])
+        res = si.find_portrait_candidates(page, templates)
+        self.assertEqual(len(res.candidates), 1)
+        self.assertFalse(res.candidates[0].masked)
+        self.assertEqual((res.candidates[0].x, res.candidates[0].y), (120 + 119 // 2, 220 + 65 // 2))
+
+    def test_real_cropped_card_fixture_matches_with_overlay_mask(self):
+        fixture = ROOT / "tests/fixtures/servant_list/jp_last_two_cards.png"
+        crop = cv2.imdecode(np.fromfile(str(fixture), dtype=np.uint8), cv2.IMREAD_COLOR)
+        # Paste crop at a known offset inside list ROI.
+        page = np.zeros((720, 1280, 3), dtype=np.uint8)
+        page[300:300 + crop.shape[0], 100:100 + crop.shape[1]] = crop
+        base_dir = str(ROOT / "assets/resource/base/image/servant_face")
+        # f_5026003.png is Elizabeth (Halloween) with 'はずす' overlay in the fixture.
+        templates, _ = si.load_scaled_portraits(["servant_face/f_5026003.png"], base_dir, base_dir)
+        res = si.find_portrait_candidates(page, templates)
+        self.assertEqual(len(res.candidates), 1)
+        self.assertTrue(res.candidates[0].masked)
+        self.assertGreater(res.candidates[0].score, 0.90)
+
+    def test_find_portrait_candidates_detects_duplicates_and_close_lookalikes(self):
+        target = _make_card(158, seed=101)
+        # Exact duplicate copies on same frame -> 2 candidates.
+        dup_page = _make_list_page([(90, 200, target), (480, 200, target)])
+        res_dup = si.find_portrait_candidates(dup_page, [("target", target)])
+        self.assertEqual(len(res_dup.candidates), 2)
+
+        # Lookalike copy slightly modified -> runner-up close in score -> ambiguous_similarity.
+        lookalike = target.copy()
+        lookalike[50:78, 50:78] = 255
+        sim_page = _make_list_page([(90, 200, target), (480, 200, lookalike)])
+        res_sim = si.find_portrait_candidates(
+            sim_page, [("target", target)], masked_threshold=0.815, min_score_margin=0.25
+        )
+        # Either 2 above threshold or 1 above with ambiguous_similarity=True.
+        self.assertTrue(len(res_sim.candidates) > 1 or res_sim.ambiguous_similarity)
+
+
+class SkillSelectActionTests(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.face_dir = Path(tmp.name)
+        self.target_img = _make_card(158, seed=7)
+        self.other_img = _make_card(158, seed=99)
+        (self.face_dir / "f_23001000.png").write_bytes(cv2.imencode(".png", self.target_img)[1].tobytes())
+        (self.face_dir / "f_23002000.png").write_bytes(cv2.imencode(".png", self.other_img)[1].tobytes())
+        self.catalog = {
+            "servants": [
+                {"id": "2300100", "collection_no": 166, "name": "BB", "name_jp": "BB",
+                 "class": "moonCancer", "rarity": 4, "images": ["f_23001000.png"]},
+                {"id": "2300200", "collection_no": 220, "name": "BB", "name_jp": "BB",
+                 "class": "moonCancer", "rarity": 5, "images": ["f_23002000.png"]},
+                {"id": "1700100", "collection_no": None, "name": "所罗门", "name_jp": "ソロモン",
+                 "class": "loreGrandCaster", "rarity": 0, "images": []},
+            ]
+        }
+
+    def _make_selector(
+        self,
+        frames,
+        *,
+        wrong_pages=(),
+        not_list_frames=(),
+        detail_frames=None,
+        card_name_ok=True,
+        profile_name_ok=False,
+        already_selected_at=(),
+        stop_on_shot=None,
+    ):
+        state = {"shot": 0, "clicks": [], "swipes": 0, "steps": []}
+        frames = list(frames)
+
+        class FakeController:
+            def post_screencap(self):
+                idx = state["shot"]
+                state["shot"] += 1
+                if stop_on_shot is not None and idx == stop_on_shot:
+                    ctx.tasker.stopping = True
+                img = frames[min(idx, len(frames) - 1)]
+                return NS(wait=lambda: NS(get=lambda: img))
+
+        def get_node_data(name):
+            if name == ssa.LIST_READY_NODE:
+                return {"attach": {"list_roi": [60, 171, 935, 549]}}
+            return {}
+
+        def run_recognition(node, image, pipeline_override=None):
+            idx = max(0, state["shot"] - 1)
+            if node == ssa.WRONG_PAGE_NODE:
+                return NS(hit=True) if idx in wrong_pages else NS(hit=False)
+            if node == ssa.LIST_READY_NODE:
+                if idx in not_list_frames or (detail_frames and idx in detail_frames):
+                    return NS(hit=False)
+                return NS(hit=True)
+            if node == ssa.DETAIL_READY_NODE:
+                return NS(hit=bool(detail_frames and idx in detail_frames))
+            if node == ssa.ALREADY_SELECTED_NODE:
+                return NS(hit=any(idx == f for f in already_selected_at))
+            if node == ssa.CARD_NAME_NODE:
+                return NS(hit=card_name_ok)
+            if node == ssa.PROFILE_NAME_NODE:
+                return NS(hit=profile_name_ok)
+            return NS(hit=False)
+
+        def run_task(entry, pipeline_override=None):
+            state["steps"].append(entry)
+            if entry == "技能选人-点击候选":
+                target = pipeline_override["技能选人-点击候选执行"]["action"]["param"]["target"]
+                state["clicks"].append(tuple(target[:2]))
+                return NS(status=NS(succeeded=True), nodes=[NS(name="技能选人-点击候选执行", completed=True)])
+            if entry == "技能选人-关闭列表":
+                state["clicks"].append(("close_list",))
+                return NS(status=NS(succeeded=True), nodes=[NS(name="技能选人-关闭列表执行", completed=True)])
+            if entry == "技能选人-列表回顶":
+                return NS(status=NS(succeeded=True), nodes=[NS(name="技能选人-列表回顶完成", completed=True)])
+            if entry in ("技能选人-列表下滑", "技能选人-列表上滑"):
+                state["swipes"] += 1
+                node = f"{entry}执行"
+                return NS(status=NS(succeeded=True), nodes=[NS(name=node, completed=True)])
+            if entry == "搓丸子网络-等待恢复":
+                return NS(status=NS(succeeded=True), nodes=[NS(name="搓丸子网络-界面无通信弹窗", completed=True)])
+            if entry == "技能选人-打开从者资料":
+                return NS(status=NS(succeeded=True), nodes=[NS(name="技能选人-从者资料就绪", completed=True)])
+            if entry == "技能选人-关闭从者资料":
+                return NS(status=NS(succeeded=True), nodes=[NS(name="技能选人-从者资料已关闭", completed=True)])
+            if entry == "强化从者-筛选准备":
+                return NS(status=NS(succeeded=True), nodes=[NS(name="强化从者-筛选完成", completed=True)])
+            raise AssertionError(f"Unexpected task entry called: {entry}")
+
+        ctx = NS(
+            tasker=NS(stopping=False, controller=FakeController()),
+            get_node_data=get_node_data,
+            run_recognition=run_recognition,
+            run_task=run_task,
+            clear_hit_count=Mock(),
+            get_hit_count=lambda _: 0,
+        )
+        selector = ssa.SkillServantSelector(
+            ctx, catalog=self.catalog, face_dir=str(self.face_dir), face_base_dir=str(self.face_dir)
+        )
+        return selector, state, ctx
+
+    def test_structural_isolation_no_enhancement_imports(self):
+        source = (CUSTOM_DIR / "skill_select_action.py").read_text(encoding="utf-8")
+        tree = ast.parse(source)
+        imported = set()
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Import):
+                imported.update(alias.name for alias in node.names)
+            elif isinstance(node, ast.ImportFrom) and node.module:
+                imported.add(node.module)
+        for forbidden in ("servant_up_action", "expball_action", "formation_action"):
+            self.assertNotIn(forbidden, imported)
+
+    def test_case1_unique_same_screen_hit_and_card_verification(self):
+        page = _make_list_page([(100, 200, self.target_img), (480, 200, self.other_img)])
+        # Single-page list: frame stays identical across bottom-confirmation swipes, then detail opens.
+        selector, state, _ = self._make_selector(
+            [page, page, page, page, page, page, page],
+            detail_frames={6},
+        )
+        with patch("skill_select_action.time.sleep"):
+            report = selector.run_selection({"servant_id": "2300100"})
+        self.assertEqual(report.status, "selected", report.reason)
+        self.assertTrue(report.identity_verified)
+        self.assertEqual(report.identity_source, "card_name")
+        self.assertEqual(report.candidate_clicks, 1)
+        self.assertEqual(state["clicks"], [(179, 279)])
+        self.assertEqual(report.templates_loaded, 1)
+        self.assertEqual((report.model_calls, report.image_uploads), (0, 0))
+
+    def test_case2_not_on_first_page_found_after_scroll_and_overlap_dedup(self):
+        p0 = _make_list_page([(480, 200, self.other_img)], bg_shift=0)
+        # Card enters near bottom of p1 and scrolls up by 240px on p2 (same physical copy!).
+        p1 = _make_list_page([(100, 480, self.target_img)], bg_shift=240)
+        p2 = _make_list_page([(100, 240, self.target_img)], bg_shift=480)
+        selector, state, _ = self._make_selector(
+            [p0, p1, p2, p2, p2, p2, p2, p2],
+            detail_frames={7},
+        )
+        with patch("skill_select_action.time.sleep"):
+            report = selector.run_selection({"servant_id": "2300100"})
+        self.assertEqual(report.status, "selected", report.reason)
+        self.assertEqual(report.candidate_clicks, 1)
+        self.assertEqual(state["clicks"], [(179, 319)])
+
+    def test_case3_not_found_after_reaching_bottom(self):
+        p0 = _make_list_page([(100, 200, self.other_img)], bg_shift=0)
+        p1 = _make_list_page([], bg_shift=200)
+        selector, state, _ = self._make_selector([p0, p1, p1, p1, p1])
+        with patch("skill_select_action.time.sleep"):
+            report = selector.run_selection({"servant_id": "2300100"})
+        self.assertEqual(report.status, "not_found")
+        self.assertIn("列表底部", report.reason)
+        self.assertEqual(state["clicks"], [])
+
+    def test_case3b_max_pages_exhausted_with_hit_rejects_unverified_uniqueness(self):
+        p0 = _make_list_page([(100, 200, self.target_img)], bg_shift=0)
+        p1 = _make_list_page([], bg_shift=220)
+        p2 = _make_list_page([], bg_shift=440)
+        # Shot 0 verifies entry page; reset_to_top=True causes shots 1,2,3 to be scanned.
+        selector, state, _ = self._make_selector([p0, p0, p1, p2])
+        with patch("skill_select_action.time.sleep"):
+            report = selector.run_selection({"servant_id": "2300100", "max_pages": 3})
+        self.assertEqual(report.status, "ambiguous")
+        self.assertIn("无法排除后续页存在多副本", report.reason)
+        self.assertEqual(state["clicks"], [])
+
+    def test_case4_same_screen_duplicate_copies_and_cross_page_copies_rejected(self):
+        # Same screen duplicate copies.
+        dup_same = _make_list_page([(100, 200, self.target_img), (500, 200, self.target_img)])
+        selector, state, _ = self._make_selector([dup_same])
+        report = selector.run_selection({"servant_id": "2300100"})
+        self.assertEqual(report.status, "ambiguous")
+        self.assertEqual(state["clicks"], [])
+
+        # Cross-page duplicate copies (different positions, not scroll overlap).
+        # Shot 0 verifies entry; shots 1..5 scan after reset_to_top.
+        p0 = _make_list_page([(100, 200, self.target_img)], bg_shift=0)
+        p1 = _make_list_page([(500, 420, self.target_img)], bg_shift=220)
+        selector2, state2, _ = self._make_selector([p0, p0, p1, p1, p1, p1])
+        report2 = selector2.run_selection({"servant_id": "2300100"})
+        self.assertEqual(report2.status, "ambiguous")
+        self.assertIn("跨页", report2.reason)
+        self.assertEqual(state2["clicks"], [])
+
+    def test_case4b_collection_number_rejected_with_hint(self):
+        selector, state, _ = self._make_selector([_make_list_page()])
+        report = selector.run_selection({"servant_id": "166"})
+        self.assertEqual(report.status, "invalid_target")
+        self.assertIn("图鉴号=166", report.reason)
+        self.assertIn("2300100", report.reason)
+        self.assertEqual(state["clicks"], [])
+
+    def test_case5_already_selected_closes_list_without_clicking_card(self):
+        page = _make_list_page([(100, 200, self.target_img)])
+        # Shot 0 verifies entry; shots 1..4 scan & confirm bottom plateau; shot 5 is detail.
+        selector, state, _ = self._make_selector(
+            [page, page, page, page, page, page],
+            already_selected_at={1},
+            detail_frames={5},
+        )
+        with patch("skill_select_action.time.sleep"):
+            report = selector.run_selection({"servant_id": "2300100"})
+        self.assertEqual(report.status, "already_selected", report.reason)
+        self.assertEqual(report.candidate_clicks, 0)
+        self.assertEqual(state["clicks"], [("close_list",)])
+        self.assertTrue(report.identity_verified)
+
+    def test_case6_wrong_page_and_detail_page_stop_without_fallback(self):
+        page = _make_list_page([(100, 200, self.target_img)])
+        # Wrong page (e.g. ordinary enhancement / append skill / CE enhancement).
+        selector, state, _ = self._make_selector([page], wrong_pages={0})
+        report = selector.run_selection({"servant_id": "2300100"})
+        self.assertEqual(report.status, "wrong_page")
+        self.assertEqual(state["clicks"], [])
+        self.assertEqual(state["swipes"], 0)
+
+        # Skill detail page instead of list -> must NOT reuse current servant.
+        selector2, state2, _ = self._make_selector([page], detail_frames={0})
+        report2 = selector2.run_selection({"servant_id": "2300100"})
+        self.assertEqual(report2.status, "wrong_page")
+        self.assertEqual(state2["clicks"], [])
+
+    def test_case7_page_switch_unverified_identity_and_cancellation(self):
+        page = _make_list_page([(100, 200, self.target_img)])
+        # Occluded / switched page mid-scan.
+        selector, state, _ = self._make_selector([page, page], not_list_frames={1})
+        report = selector.run_selection({"servant_id": "2300100"})
+        self.assertEqual(report.status, "wrong_page")
+        self.assertEqual(state["clicks"], [])
+
+        # Card name unreadable, profile fallback mismatches -> stops without closing profile.
+        selector2, state2, _ = self._make_selector(
+            [page, page, page, page, page, page, page],
+            detail_frames={6},
+            card_name_ok=False,
+            profile_name_ok=False,
+        )
+        with patch("skill_select_action.time.sleep"):
+            report2 = selector2.run_selection({"servant_id": "2300100"})
+        self.assertEqual(report2.status, "unverified_identity")
+        self.assertIn("技能选人-打开从者资料", state2["steps"])
+        self.assertNotIn("技能选人-关闭从者资料", state2["steps"])
+
+        # Card name unreadable, profile fallback succeeds -> verified via profile_name.
+        selector3, state3, _ = self._make_selector(
+            [page, page, page, page, page, page, page, page],
+            detail_frames={6},
+            card_name_ok=False,
+            profile_name_ok=True,
+        )
+        with patch("skill_select_action.time.sleep"):
+            report3 = selector3.run_selection({"servant_id": "2300100"})
+        self.assertEqual(report3.status, "selected")
+        self.assertEqual(report3.identity_source, "profile_name")
+        self.assertIn("技能选人-关闭从者资料", state3["steps"])
+
+        # Cancellation mid-run stops immediately.
+        selector4, state4, _ = self._make_selector([page, page], stop_on_shot=1)
+        report4 = selector4.run_selection({"servant_id": "2300100"})
+        self.assertEqual(report4.status, "stopped")
+        self.assertEqual(state4["clicks"], [])
+
+
+if __name__ == "__main__":
+    unittest.main()

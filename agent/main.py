@@ -37,6 +37,7 @@ import bond_rotation_action
 import current_bond_completion_action
 import inventory_scan_action
 import servant_up_action
+import skill_select_action
 import general_navigation_action
 import ocr_logger
 import support_action

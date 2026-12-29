@@ -1,0 +1,344 @@
+"""Component tests and structural zero-consumption proof for F1 skill selection pipeline."""
+from copy import deepcopy
+import json
+import os
+from pathlib import Path
+import re
+import sys
+import tempfile
+import unittest
+from unittest.mock import patch
+
+import maa
+import numpy as np
+from maa.agent.agent_server import AgentServer
+from maa.controller import CustomController
+from maa.custom_action import CustomAction
+from maa.custom_recognition import CustomRecognition
+from maa.define import LoggingLevelEnum
+from maa.library import Library
+from maa.resource import Resource
+from maa.tasker import Tasker
+
+ROOT = Path(__file__).resolve().parents[2]
+CUSTOM_DIR = ROOT / "agent" / "custom"
+if str(CUSTOM_DIR) not in sys.path:
+    sys.path.insert(0, str(CUSTOM_DIR))
+
+with patch.object(AgentServer, "custom_action", lambda *args: lambda cls: cls):
+    from skill_select_action import ALLOWED_NODE_NAMES
+
+
+FORBIDDEN_NODE_SUBSTRINGS = (
+    "自动强化-",
+    "自动强化从者技能",
+    "追加强化-",
+    "自动强化从者追加技能",
+    "强化从者-强化",
+    "强化从者-突破",
+    "强化从者-执行自动填充",
+    "强化从者-开启自动填充",
+    "强化从者-点喂狗粮决定",
+    "强化从者-点突破",
+    "强化从者-限时从者强化确认",
+    "搓丸子-提交",
+    "搓丸子-选择素材",
+    "搓丸子-确认素材",
+    "友情召唤-",
+)
+
+FORBIDDEN_TEMPLATES = (
+    "决定.png",
+    "强化按钮.png",
+    "强化按钮2.png",
+    "实行按钮.png",
+    "自动加载",
+)
+
+
+def _strip_edge(edge):
+    name = edge if isinstance(edge, str) else edge["name"]
+    return re.sub(r"^\[[^]]+\]", "", name)
+
+
+def _collect_refs(node):
+    """Collect all node references from next, on_error, and recognition all_of/any_of."""
+    refs = set()
+    for field in ("next", "on_error"):
+        for edge in node.get(field) or []:
+            refs.add(_strip_edge(edge))
+
+    def walk_rec(rec):
+        if not isinstance(rec, dict):
+            return
+        param = rec.get("param") or {}
+        for key in ("all_of", "any_of"):
+            for item in param.get(key) or []:
+                if isinstance(item, str):
+                    refs.add(item)
+                elif isinstance(item, dict):
+                    walk_rec(item.get("recognition"))
+
+    walk_rec(node.get("recognition"))
+    return refs
+
+
+def _collect_templates(node):
+    templates = []
+
+    def walk_rec(rec):
+        if not isinstance(rec, dict):
+            return
+        param = rec.get("param") or {}
+        tpl = param.get("template")
+        if isinstance(tpl, str):
+            templates.append(tpl)
+        elif isinstance(tpl, list):
+            templates.extend(t for t in tpl if isinstance(t, str))
+        for key in ("all_of", "any_of"):
+            for item in param.get(key) or []:
+                if isinstance(item, dict):
+                    walk_rec(item.get("recognition"))
+
+    walk_rec(node.get("recognition"))
+    return templates
+
+
+class MemoryController(CustomController):
+    def __init__(self):
+        super().__init__()
+        self.inputs = []
+
+    def connect(self): return True
+    def request_uuid(self): return "f1-skill-select-memory-only"
+    def get_features(self): return 0
+    def screencap(self): return np.zeros((720, 1280, 3), dtype=np.uint8)
+    def reject(self, *args):
+        self.inputs.append(args)
+        return False
+    start_app = stop_app = click = swipe = touch_down = touch_move = touch_up = reject
+    click_key = input_text = key_down = key_up = reject
+
+
+class SkillSelectPipelineTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        Library.open(Path(os.environ.get("MAAFW_BINARY_PATH", Path(maa.__file__).parent / "bin")))
+        Tasker.set_log_dir("")
+        Tasker.set_stdout_level(LoggingLevelEnum.Off)
+        cls.all_base = {}
+        for path in sorted((ROOT / "assets/resource/base/pipeline").glob("*.json")):
+            cls.all_base.update(json.loads(path.read_text(encoding="utf-8")))
+        cls.skill_nodes = json.loads(
+            (ROOT / "assets/resource/base/pipeline/技能选人验证.json").read_text(encoding="utf-8")
+        )
+
+    def _reachable_closure(self, roots):
+        visited = set()
+        stack = list(roots)
+        while stack:
+            name = stack.pop()
+            if name in visited:
+                continue
+            visited.add(name)
+            node = self.all_base.get(name)
+            if node is None:
+                continue
+            stack.extend(_collect_refs(node))
+        return visited
+
+    def test_case8_structural_zero_consumption_graph_closure(self):
+        roots = ["技能选人-入口", *ALLOWED_NODE_NAMES]
+        reachable = self._reachable_closure(roots)
+        self.assertIn("技能选人-完成", reachable)
+        self.assertIn("技能选人-失败停止", reachable)
+
+        for name in sorted(reachable):
+            self.assertIn(name, self.all_base, f"Dangling node reference: {name}")
+            for forbidden in FORBIDDEN_NODE_SUBSTRINGS:
+                self.assertNotIn(forbidden, name, f"Forbidden node reachable from F1: {name}")
+            templates = _collect_templates(self.all_base[name])
+            for tpl in templates:
+                for forbidden_tpl in FORBIDDEN_TEMPLATES:
+                    self.assertNotIn(
+                        forbidden_tpl, tpl,
+                        f"Forbidden template {tpl!r} reachable via node {name}",
+                    )
+        # Ensure entry node is not referenced by any production upgrade pipeline.
+        upgrade_roots = ["自动强化从者技能", "自动强化从者追加技能", "强化从者"]
+        upgrade_closure = self._reachable_closure(upgrade_roots)
+        for node in self.skill_nodes:
+            self.assertNotIn(node, upgrade_closure, f"F1 node leaked into upgrade graph: {node}")
+
+    def test_all_cn_pipeline_overrides_preserve_zero_consumption(self):
+        merged = deepcopy(self.all_base)
+        for path in sorted((ROOT / "assets/resource/cn/pipeline").glob("*.json")):
+            data = json.loads(path.read_text(encoding="utf-8"))
+            for key, value in data.items():
+                if key in merged:
+                    merged[key] = {**merged[key], **value}
+                else:
+                    merged[key] = value
+        visited, stack = set(), ["技能选人-入口", *ALLOWED_NODE_NAMES]
+        while stack:
+            name = stack.pop()
+            if name in visited or name not in merged:
+                continue
+            visited.add(name)
+            stack.extend(_collect_refs(merged[name]))
+        for name in sorted(visited):
+            for forbidden in FORBIDDEN_NODE_SUBSTRINGS:
+                self.assertNotIn(forbidden, name, f"CN override leaked forbidden node: {name}")
+
+    def test_skill_list_and_detail_page_guards_reject_wrong_pages(self):
+        folder = ROOT / "assets/resource/base/pipeline"
+        nodes = {}
+        for file in ("强化从者.json", "搓丸子从者.json", "搓丸子网络.json", "技能选人验证.json"):
+            nodes.update(json.loads((folder / file).read_text(encoding="utf-8")))
+
+        # Map each virtual scene to which leaf recognizers fire.
+        state = {"scene": "skill_list"}
+        actions = []
+        scene_rules = {
+            "skill_list": {"bright", "skill_title", "servant_count"},
+            "skill_detail": {"bright", "skill_title", "reselect"},
+            "append_skill_list": {"bright", "skill_title", "wrong_title", "servant_count"},
+            "ordinary_enh_list": {"bright", "wrong_title", "servant_count"},
+            "ce_enh_list": {"bright", "wrong_title"},
+            "occluded": set(),
+        }
+
+        class Screen(CustomRecognition):
+            def analyze(self, context, argv):
+                flags = scene_rules[state["scene"]]
+                tag = json.loads(argv.custom_recognition_param)["tag"]
+                return (0, 0, 10, 10) if tag in flags else None
+
+        class RecordAction(CustomAction):
+            def run(self, context, argv):
+                actions.append(argv.node_name)
+                return True
+
+        def replace_leaf(node_name, tag):
+            nodes[node_name]["recognition"] = {
+                "type": "Custom",
+                "param": {"custom_recognition": "mock", "custom_recognition_param": {"tag": tag}},
+            }
+
+        replace_leaf("强化从者-入口亮起", "bright")
+        replace_leaf("技能选人-主动技能标题", "skill_title")
+        replace_leaf("技能选人-误入其他页标志", "wrong_title")
+        replace_leaf("技能选人-持有从者标志", "servant_count")
+        replace_leaf("强化从者-重新选择从者", "reselect")
+        replace_leaf("搓丸子网络-重试", "network_popup")
+        replace_leaf("搓丸子网络-重试耗尽", "network_popup")
+        for action_node in ("技能选人-列表回顶执行", "技能选人-点击候选执行", "技能选人-关闭列表执行",
+                            "技能选人-列表下滑执行", "技能选人-长按从者资料"):
+            nodes[action_node]["action"] = {"type": "Custom", "param": {"custom_action": "record"}}
+        for node in nodes.values():
+            node.update(pre_delay=0, post_delay=0, timeout=150, rate_limit=1)
+
+        with tempfile.TemporaryDirectory() as directory:
+            bundle = Path(directory)
+            (bundle / "pipeline").mkdir()
+            (bundle / "pipeline/test.json").write_text(json.dumps(nodes, ensure_ascii=False), encoding="utf-8")
+            resource = Resource()
+            self.assertTrue(resource.post_bundle(bundle).wait().succeeded)
+            resource.register_custom_recognition("mock", Screen())
+            resource.register_custom_action("record", RecordAction())
+            controller = MemoryController()
+            self.assertTrue(controller.post_connection().wait().succeeded)
+            tasker = Tasker()
+            self.assertTrue(tasker.bind(resource, controller))
+            try:
+                # Positive predicates fire only on their matching page (caller pairs with wrong-page check).
+                expected = {
+                    "skill_list": (True, False, False),
+                    "skill_detail": (False, True, False),
+                    "append_skill_list": (True, False, True),
+                    "ordinary_enh_list": (False, False, True),
+                    "ce_enh_list": (False, False, True),
+                    "occluded": (False, False, False),
+                }
+                for scene, (want_list, want_detail, want_wrong) in expected.items():
+                    with self.subTest(scene=scene):
+                        state["scene"] = scene
+                        j_list = tasker.post_task("技能选人-选人列表就绪").wait()
+                        j_detail = tasker.post_task("技能选人-详情页就绪").wait()
+                        j_wrong = tasker.post_task("技能选人-误入其他页标志").wait()
+                        self.assertEqual(j_list.succeeded, want_list)
+                        self.assertEqual(j_detail.succeeded, want_detail)
+                        self.assertEqual(j_wrong.succeeded, want_wrong)
+
+                # Crucial: on append_skill_list (where '技能强化' substring could match),
+                # EVERY action entry MUST hit 技能选人-误入其他页停止 and execute ZERO actions!
+                actions.clear()
+                state["scene"] = "append_skill_list"
+                for entry in ("技能选人-列表回顶", "技能选人-点击候选",
+                              "技能选人-关闭列表", "技能选人-列表下滑", "技能选人-打开从者资料"):
+                    with self.subTest(intercept=entry):
+                        job = tasker.post_task(entry).wait()
+                        detail = tasker.get_task_detail(job.job_id)
+                        self.assertTrue(
+                            any(step.name == "技能选人-误入其他页停止" and step.completed for step in detail.nodes),
+                            f"Expected wrong-page stop for {entry}",
+                        )
+                self.assertEqual(actions, [])
+                self.assertEqual(controller.inputs, [])
+            finally:
+                tasker.post_stop().wait()
+
+    def test_profile_close_and_click_guards_never_fire_on_wrong_page(self):
+        folder = ROOT / "assets/resource/base/pipeline"
+        nodes = {}
+        for file in ("强化从者.json", "搓丸子从者.json", "搓丸子网络.json", "技能选人验证.json"):
+            nodes.update(json.loads((folder / file).read_text(encoding="utf-8")))
+
+        actions = []
+
+        class NeverHit(CustomRecognition):
+            def analyze(self, context, argv):
+                return None
+
+        class RecordAction(CustomAction):
+            def run(self, context, argv):
+                actions.append(argv.node_name)
+                return True
+
+        for name in ("强化从者-入口亮起", "技能选人-主动技能标题", "技能选人-误入其他页标志",
+                     "技能选人-持有从者标志", "强化从者-重新选择从者",
+                     "搓丸子网络-重试", "搓丸子网络-重试耗尽"):
+            nodes[name]["recognition"] = {"type": "Custom", "param": {"custom_recognition": "never"}}
+        for name in ("技能选人-列表回顶执行", "技能选人-点击候选执行",
+                     "技能选人-关闭列表执行", "技能选人-列表下滑执行",
+                     "技能选人-长按从者资料"):
+            nodes[name]["action"] = {"type": "Custom", "param": {"custom_action": "record"}}
+        for node in nodes.values():
+            node.update(pre_delay=0, post_delay=0, timeout=100, rate_limit=1)
+
+        with tempfile.TemporaryDirectory() as directory:
+            bundle = Path(directory)
+            (bundle / "pipeline").mkdir()
+            (bundle / "pipeline/test.json").write_text(json.dumps(nodes, ensure_ascii=False), encoding="utf-8")
+            resource = Resource()
+            self.assertTrue(resource.post_bundle(bundle).wait().succeeded)
+            resource.register_custom_recognition("never", NeverHit())
+            resource.register_custom_action("record", RecordAction())
+            controller = MemoryController()
+            self.assertTrue(controller.post_connection().wait().succeeded)
+            tasker = Tasker()
+            self.assertTrue(tasker.bind(resource, controller))
+            try:
+                for entry in ("技能选人-列表回顶", "技能选人-点击候选",
+                              "技能选人-关闭列表", "技能选人-列表下滑", "技能选人-打开从者资料"):
+                    with self.subTest(entry=entry):
+                        job = tasker.post_task(entry).wait()
+                        self.assertFalse(job.succeeded)
+                self.assertEqual(actions, [])
+                self.assertEqual(controller.inputs, [])
+            finally:
+                tasker.post_stop().wait()
+
+
+if __name__ == "__main__":
+    unittest.main()

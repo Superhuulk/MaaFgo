@@ -1,0 +1,505 @@
+{
+  "技能选人-入口": {
+    "action": {
+      "type": "Custom",
+      "param": {
+        "custom_action": "verify_skill_servant_selection"
+      }
+    },
+    "attach": {
+      "servant_id": "",
+      "apply_filter": false,
+      "reset_to_top": true,
+      "verify_cross_page_duplicates": true,
+      "max_pages": 12
+    },
+    "next": [
+      "技能选人-完成"
+    ],
+    "on_error": [
+      "技能选人-失败停止"
+    ],
+    "doc": "F1 实验入口：仅在主动技能强化选人列表中定位、选择并核验指定从者身份。结构上不可达任何技能升级、确认、素材选择、投喂或 QP 消耗节点。"
+  },
+  "技能选人-完成": {
+    "on_error": [],
+    "next": [],
+    "doc": "F1 选人与身份核验完成终点（无动作、无出边、零消费）。"
+  },
+  "技能选人-失败停止": {
+    "action": {
+      "type": "StopTask"
+    },
+    "on_error": [],
+    "next": [],
+    "focus": {
+      "Node.Recognition.Starting": "技能选人验证未完成，已停止（零强化、零消耗）。请查看日志。"
+    }
+  },
+  "技能选人-主动技能标题": {
+    "on_error": [],
+    "timeout": 0,
+    "recognition": {
+      "type": "Or",
+      "param": {
+        "any_of": [
+          {
+            "sub_name": "base/技能选人验证/技能选人-主动技能标题/OCR1",
+            "recognition": {
+              "type": "OCR",
+              "param": {
+                "roi": [680, 0, 600, 100],
+                "expected": [
+                  "^\\s*(?:技能强化|サーヴァントスキル強化)\\s*$"
+                ],
+                "threshold": 0.85
+              }
+            }
+          },
+          {
+            "recognition": {
+              "type": "TemplateMatch",
+              "param": {
+                "roi": [680, 0, 600, 100],
+                "template": [
+                  "从者技能强化/强化界面识别.png"
+                ],
+                "threshold": 0.85
+              }
+            }
+          }
+        ]
+      }
+    },
+    "doc": "识别顶部「技能强化」（国服）/「サーヴァントスキル強化」（日服）标题。须配合「技能选人-非其他强化页」排除「追加技能强化」子串误命中。待国服实机截图校准精确 ROI。"
+  },
+  "技能选人-误入其他页标志": {
+    "on_error": [],
+    "timeout": 0,
+    "recognition": {
+      "type": "Or",
+      "param": {
+        "any_of": [
+          {
+            "sub_name": "base/技能选人验证/技能选人-误入其他页标志/OCR1",
+            "recognition": {
+              "type": "OCR",
+              "param": {
+                "roi": [680, 0, 600, 100],
+                "expected": [
+                  "追加技能|アペンドスキル|从者强化|從者強化|サーヴァント強化|概念礼装强化|概念礼装強化|灵基再临|靈基再臨|霊基再臨|灵衣开放|霊衣開放"
+                ],
+                "threshold": 0.8
+              }
+            }
+          },
+          {
+            "recognition": {
+              "type": "TemplateMatch",
+              "param": {
+                "roi": [680, 0, 600, 100],
+                "template": [
+                  "从者技能强化/追加强化界面识别.png"
+                ],
+                "threshold": 0.8
+              }
+            }
+          }
+        ]
+      }
+    },
+    "doc": "负向防护：识别追加技能强化、普通从者强化、概念礼装强化、灵基再临等非主动技能页面。"
+  },
+  "技能选人-误入其他页停止": {
+    "on_error": [],
+    "next": [],
+    "recognition": {
+      "type": "Or",
+      "param": {
+        "any_of": [
+          "技能选人-误入其他页标志"
+        ]
+      }
+    },
+    "action": {
+      "type": "DoNothing"
+    },
+    "focus": {
+      "Node.Recognition.Succeeded": "检测到非主动技能强化页面，已拦截动作并结束本步（零强化、零消耗）。"
+    },
+    "doc": "放在各选人动作分支之前作为无动作硬拦截终点，避免追加技能强化等标题子串误命中，且在 task detail 中保留明确审计记录。"
+  },
+  "技能选人-持有从者标志": {
+    "on_error": [],
+    "timeout": 0,
+    "recognition": {
+      "type": "TemplateMatch",
+      "param": {
+        "roi": [16, 84, 285, 96],
+        "template": [
+          "强化从者/强化界面判定.png"
+        ],
+        "threshold": 0.8
+      }
+    },
+    "doc": "复用「持有从者:」模板。具体 ROI 与技能页一致性待国服实机截图验证。"
+  },
+  "技能选人-选人列表就绪": {
+    "on_error": [],
+    "timeout": 0,
+    "recognition": {
+      "type": "And",
+      "param": {
+        "all_of": [
+          "强化从者-入口亮起",
+          "技能选人-主动技能标题",
+          "技能选人-持有从者标志"
+        ]
+      }
+    },
+    "attach": {
+      "list_roi": [60, 171, 935, 549],
+      "layout_calibrated": false
+    },
+    "doc": "主动技能选人列表正向页面守卫。调用方须同时排除「技能选人-误入其他页标志」。list_roi 暂沿用普通强化列表默认值 [60, 171, 935, 549]，待国服实机截图校准。"
+  },
+  "技能选人-详情页就绪": {
+    "on_error": [],
+    "timeout": 0,
+    "recognition": {
+      "type": "And",
+      "param": {
+        "all_of": [
+          "强化从者-入口亮起",
+          "技能选人-主动技能标题",
+          "强化从者-重新选择从者"
+        ]
+      }
+    },
+    "doc": "主动技能详情页正向页面守卫。调用方须同时排除「技能选人-误入其他页标志」和「技能选人-持有从者标志」。不依赖普通强化页底部的「强化完成界面.png」。"
+  },
+  "技能选人-列表回顶": {
+    "next": [
+      "[JumpBack]搓丸子网络-重试",
+      "搓丸子网络-重试耗尽",
+      "技能选人-误入其他页停止",
+      "技能选人-列表回顶执行"
+    ],
+    "on_error": [],
+    "timeout": 15000
+  },
+  "技能选人-列表回顶执行": {
+    "recognition": {
+      "type": "And",
+      "param": {
+        "all_of": [
+          "技能选人-选人列表就绪"
+        ]
+      }
+    },
+    "action": {
+      "type": "Click",
+      "param": {
+        "target": [1005, 198, 16, 8]
+      }
+    },
+    "post_delay": 1000,
+    "max_hit": 1,
+    "next": [
+      "[JumpBack]搓丸子网络-重试",
+      "搓丸子网络-重试耗尽",
+      "技能选人-列表回顶完成"
+    ],
+    "on_error": [],
+    "timeout": 5000,
+    "doc": "滚动条顶端坐标暂沿用普通强化列表 [1005, 198, 16, 8]；若实机技能列表为全宽 6 列，需校准为 x=1231 附近。"
+  },
+  "技能选人-列表回顶完成": {
+    "recognition": {
+      "type": "And",
+      "param": {
+        "all_of": [
+          "技能选人-选人列表就绪"
+        ]
+      }
+    },
+    "on_error": [],
+    "timeout": 5000
+  },
+  "技能选人-列表下滑": {
+    "next": [
+      "[JumpBack]搓丸子网络-重试",
+      "搓丸子网络-重试耗尽",
+      "技能选人-误入其他页停止",
+      "技能选人-列表下滑执行"
+    ],
+    "on_error": [],
+    "timeout": 5000
+  },
+  "技能选人-列表下滑执行": {
+    "recognition": {
+      "type": "And",
+      "param": {
+        "all_of": [
+          "技能选人-选人列表就绪"
+        ]
+      }
+    },
+    "action": {
+      "type": "Swipe",
+      "param": {
+        "begin": [600, 560, 1, 1],
+        "end": [600, 200, 1, 1],
+        "duration": 400
+      }
+    },
+    "post_delay": 800,
+    "max_hit": 1,
+    "on_error": [],
+    "timeout": 3000
+  },
+  "技能选人-列表上滑": {
+    "next": [
+      "[JumpBack]搓丸子网络-重试",
+      "搓丸子网络-重试耗尽",
+      "技能选人-误入其他页停止",
+      "技能选人-列表上滑执行"
+    ],
+    "on_error": [],
+    "timeout": 5000
+  },
+  "技能选人-列表上滑执行": {
+    "recognition": {
+      "type": "And",
+      "param": {
+        "all_of": [
+          "技能选人-选人列表就绪"
+        ]
+      }
+    },
+    "action": {
+      "type": "Swipe",
+      "param": {
+        "begin": [600, 200, 1, 1],
+        "end": [600, 560, 1, 1],
+        "duration": 400
+      }
+    },
+    "post_delay": 800,
+    "max_hit": 1,
+    "on_error": [],
+    "timeout": 3000
+  },
+  "技能选人-点击候选": {
+    "next": [
+      "[JumpBack]搓丸子网络-重试",
+      "搓丸子网络-重试耗尽",
+      "技能选人-误入其他页停止",
+      "技能选人-点击候选执行"
+    ],
+    "on_error": [],
+    "timeout": 5000
+  },
+  "技能选人-点击候选执行": {
+    "recognition": {
+      "type": "And",
+      "param": {
+        "all_of": [
+          "技能选人-选人列表就绪"
+        ]
+      }
+    },
+    "action": {
+      "type": "Click",
+      "param": {
+        "target": [0, 0, 1, 1]
+      }
+    },
+    "post_delay": 800,
+    "max_hit": 1,
+    "on_error": [],
+    "timeout": 3000,
+    "doc": "仅在唯一性复核通过后，由业务层覆盖 target 并通过 Pipeline 执行一次点击。"
+  },
+  "技能选人-关闭列表": {
+    "next": [
+      "[JumpBack]搓丸子网络-重试",
+      "搓丸子网络-重试耗尽",
+      "技能选人-误入其他页停止",
+      "技能选人-关闭列表执行"
+    ],
+    "on_error": [],
+    "timeout": 5000
+  },
+  "技能选人-关闭列表执行": {
+    "recognition": {
+      "type": "And",
+      "param": {
+        "all_of": [
+          "技能选人-选人列表就绪"
+        ]
+      }
+    },
+    "action": {
+      "type": "Click",
+      "param": {
+        "target": [25, 12, 135, 55]
+      }
+    },
+    "post_delay": 800,
+    "max_hit": 1,
+    "on_error": [],
+    "timeout": 3000,
+    "doc": "候选卡片已显示「卸除/はずす」时关闭列表沿用当前选中对象，避免再次点击卡片反而解除选择。"
+  },
+  "技能选人-已选从者名称": {
+    "on_error": [],
+    "timeout": 0,
+    "recognition": {
+      "type": "OCR",
+      "param": {
+        "roi": [125, 622, 150, 24],
+        "expected": [
+          "^永不匹配默认名称$"
+        ],
+        "threshold": 0.9,
+        "only_rec": true
+      }
+    },
+    "doc": "技能详情页卡面姓名小字 ROI，运行时由业务层覆盖精确名称正则。ROI 暂沿用普通强化卡面默认值，待国服技能详情页实机截图校准。"
+  },
+  "技能选人-打开从者资料": {
+    "on_error": [],
+    "timeout": 15000,
+    "next": [
+      "[JumpBack]搓丸子网络-重试",
+      "搓丸子网络-重试耗尽",
+      "技能选人-误入其他页停止",
+      "技能选人-长按从者资料"
+    ]
+  },
+  "技能选人-长按从者资料": {
+    "on_error": [],
+    "timeout": 15000,
+    "recognition": {
+      "type": "And",
+      "param": {
+        "all_of": [
+          "技能选人-详情页就绪"
+        ],
+        "box_index": 0
+      }
+    },
+    "action": {
+      "type": "LongPress",
+      "param": {
+        "target": [190, 320, 1, 1],
+        "duration": 1500
+      }
+    },
+    "post_delay": 600,
+    "max_hit": 1,
+    "next": [
+      "技能选人-等待从者资料"
+    ],
+    "doc": "卡面小字不可读时，长按已选从者卡打开资料页读取大字姓名。坐标待国服技能详情页实机校准。"
+  },
+  "技能选人-等待从者资料": {
+    "on_error": [],
+    "timeout": 15000,
+    "next": [
+      "[JumpBack]搓丸子网络-重试",
+      "搓丸子网络-重试耗尽",
+      "技能选人-从者资料就绪"
+    ]
+  },
+  "技能选人-从者资料就绪": {
+    "on_error": [],
+    "timeout": 15000,
+    "recognition": {
+      "type": "And",
+      "param": {
+        "all_of": [
+          "搓丸子-从者资料页面"
+        ],
+        "box_index": 0
+      }
+    }
+  },
+  "技能选人-关闭从者资料": {
+    "on_error": [],
+    "timeout": 15000,
+    "next": [
+      "[JumpBack]搓丸子网络-重试",
+      "搓丸子网络-重试耗尽",
+      "技能选人-执行关闭从者资料"
+    ]
+  },
+  "技能选人-执行关闭从者资料": {
+    "on_error": [],
+    "timeout": 15000,
+    "recognition": {
+      "type": "And",
+      "param": {
+        "all_of": [
+          "搓丸子-从者资料页面"
+        ],
+        "box_index": 0
+      }
+    },
+    "action": {
+      "type": "Click",
+      "param": {
+        "target_offset": [34, 29, -68, -58]
+      }
+    },
+    "max_hit": 2,
+    "post_delay": 600,
+    "next": [
+      "技能选人-等待从者资料关闭"
+    ]
+  },
+  "技能选人-等待从者资料关闭": {
+    "on_error": [],
+    "timeout": 15000,
+    "next": [
+      "[JumpBack]搓丸子网络-重试",
+      "搓丸子网络-重试耗尽",
+      "技能选人-从者资料已关闭",
+      "技能选人-复核资料关闭按钮"
+    ]
+  },
+  "技能选人-复核资料关闭按钮": {
+    "recognition": {
+      "type": "And",
+      "param": {
+        "all_of": [
+          "搓丸子-资料关闭按钮"
+        ]
+      }
+    },
+    "max_hit": 1,
+    "post_delay": 500,
+    "timeout": 15000,
+    "on_error": [],
+    "next": [
+      "[JumpBack]搓丸子网络-重试",
+      "搓丸子网络-重试耗尽",
+      "技能选人-从者资料已关闭",
+      "技能选人-执行关闭从者资料"
+    ]
+  },
+  "技能选人-从者资料已关闭": {
+    "on_error": [],
+    "timeout": 15000,
+    "recognition": {
+      "type": "And",
+      "param": {
+        "all_of": [
+          "技能选人-详情页就绪"
+        ],
+        "box_index": 0
+      }
+    }
+  }
+}

@@ -49,10 +49,15 @@ def build(root: Path = ROOT) -> dict:
     mask_bool = (mask158 > 0).reshape(-1)
     mask32 = (cv2.resize(mask158, (32, 32), interpolation=cv2.INTER_NEAREST) > 0).reshape(-1)
 
+    skill_mask158 = si.skill_portrait_mask(158, 158)
+    skill_mask_bool = (skill_mask158 > 0).reshape(-1)
+    skill_mask32 = (cv2.resize(skill_mask158, (32, 32), interpolation=cv2.INTER_NEAREST) > 0).reshape(-1)
+
     sids: list[str] = []
     imgs: list[np.ndarray] = []
     p32: list[np.ndarray] = []
     m32: list[np.ndarray] = []
+    sm32: list[np.ndarray] = []
 
     for row in catalog.get("servants") or []:
         sid = str(row["id"])
@@ -65,23 +70,31 @@ def build(root: Path = ROOT) -> dict:
             small_n3 = small.reshape(-1, 3)
             pv = _per_channel_unit_vector(small_n3)
             mv = _per_channel_unit_vector(small_n3[mask32])
+            smv = _per_channel_unit_vector(small_n3[skill_mask32])
             sids.append(sid)
             imgs.append(img)
             p32.append(pv)
             m32.append(mv)
+            sm32.append(smv)
 
     if not sids:
         return {"schema": 1, "plain_threshold": PLAIN_THRESHOLD, "masked_threshold": MASKED_THRESHOLD, "lookalikes": {}}
 
     sim_p = np.stack(p32) @ np.stack(p32).T
     sim_m = np.stack(m32) @ np.stack(m32).T
+    sim_sm = np.stack(sm32) @ np.stack(sm32).T
     cand_pairs = set()
-    for i, j in np.vstack([np.argwhere(sim_p >= COARSE_PLAIN_FLOOR), np.argwhere(sim_m >= COARSE_MASKED_FLOOR)]):
+    for i, j in np.vstack([
+        np.argwhere(sim_p >= COARSE_PLAIN_FLOOR),
+        np.argwhere(sim_m >= COARSE_MASKED_FLOOR),
+        np.argwhere(sim_sm >= COARSE_MASKED_FLOOR),
+    ]):
         if i < j and sids[i] != sids[j]:
             cand_pairs.add((int(i), int(j)))
 
     exact_p: dict[int, np.ndarray] = {}
     exact_m: dict[int, np.ndarray] = {}
+    exact_sm: dict[int, np.ndarray] = {}
 
     def vec_p(k: int) -> np.ndarray:
         if k not in exact_p:
@@ -93,11 +106,17 @@ def build(root: Path = ROOT) -> dict:
             exact_m[k] = _per_channel_unit_vector(imgs[k].reshape(-1, 3)[mask_bool])
         return exact_m[k]
 
+    def vec_sm(k: int) -> np.ndarray:
+        if k not in exact_sm:
+            exact_sm[k] = _per_channel_unit_vector(imgs[k].reshape(-1, 3)[skill_mask_bool])
+        return exact_sm[k]
+
     peers: dict[str, set[str]] = collections.defaultdict(set)
     for i, j in cand_pairs:
         sp = float(np.dot(vec_p(i), vec_p(j)))
         sm = float(np.dot(vec_m(i), vec_m(j)))
-        if sp >= PLAIN_THRESHOLD or sm >= MASKED_THRESHOLD:
+        ssm = float(np.dot(vec_sm(i), vec_sm(j)))
+        if sp >= PLAIN_THRESHOLD or sm >= MASKED_THRESHOLD or ssm >= MASKED_THRESHOLD:
             peers[sids[i]].add(sids[j])
             peers[sids[j]].add(sids[i])
 

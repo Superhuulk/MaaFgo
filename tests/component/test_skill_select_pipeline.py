@@ -365,7 +365,7 @@ class SkillSelectPipelineTests(unittest.TestCase):
             self.assertTrue(probe["business_succeeded"])
             self.assertEqual(set(probe["nodes"]), set(cli.PROBE_NODES))
             self.assertFalse(probe["nodes"]["技能选人-列表在顶部"]["hit"])
-            self.assertTrue(probe["nodes"]["技能选人-列表在顶部"]["uncalibrated"])
+            self.assertNotIn("uncalibrated", probe["nodes"]["技能选人-列表在顶部"])
             self.assertEqual(controller.inputs, [])
 
             run_out = cli._run_live_selection(tasker, resource, {
@@ -377,9 +377,9 @@ class SkillSelectPipelineTests(unittest.TestCase):
                 "max_pages": 4,
             })
             self.assertFalse(run_out["business_succeeded"])
-            # Uncalibrated default pipeline must stop before any screenshot or network wait.
-            self.assertEqual(run_out["report"]["status"], "ambiguous")
-            self.assertEqual(run_out["selector_screenshots"], 0)
+            # Calibrated pipeline on a blank frame must reject as wrong_page with zero inputs.
+            self.assertEqual(run_out["report"]["status"], "wrong_page")
+            self.assertGreaterEqual(run_out["selector_screenshots"], 1)
             self.assertEqual(controller.inputs, [])
         finally:
             tasker.post_stop().wait()

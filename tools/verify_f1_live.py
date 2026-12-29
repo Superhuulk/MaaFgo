@@ -181,15 +181,28 @@ def _probe_screen(
         else:
             cn_dir = str(ROOT / "assets/resource/cn/image/servant_face")
             base_dir = str(ROOT / "assets/resource/base/image/servant_face")
+            card_scale, zoom_mode = si.detect_list_card_scale(img, sx, sy)
             owned, excluded = si.collect_unique_servant_face_files(servant, cn_dir, base_dir, catalog=catalog)
-            tpls, skipped = si.load_scaled_portraits(owned, cn_dir, base_dir, sx, sy)
-            res_narrow = si.find_portrait_candidates(img, tpls, roi=(60, 171, 935, 549), sx=sx, sy=sy)
-            res_wide = si.find_portrait_candidates(img, tpls, roi=(60, 171, 1150, 549), sx=sx, sy=sy)
-            res_detail = si.find_portrait_candidates(img, tpls, roi=sa.DEFAULT_DETAIL_PORTRAIT_ROI, sx=sx, sy=sy)
+            tpls, skipped = si.load_scaled_portraits(owned, cn_dir, base_dir, sx * card_scale, sy * card_scale)
+            cluster_r = max(16, int(round(48 * card_scale)))
+            res_narrow = si.find_portrait_candidates(
+                img, tpls, roi=(60, 171, 935, 549), sx=sx, sy=sy,
+                cluster_radius_px=cluster_r, mask_fn=si.skill_portrait_mask,
+            )
+            res_wide = si.find_portrait_candidates(
+                img, tpls, roi=(60, 171, 1150, 549), sx=sx, sy=sy,
+                cluster_radius_px=cluster_r, mask_fn=si.skill_portrait_mask,
+            )
+            res_detail = si.find_portrait_candidates(
+                img, tpls, roi=sa.DEFAULT_DETAIL_PORTRAIT_ROI, sx=sx, sy=sy,
+                cluster_radius_px=cluster_r, mask_fn=si.portrait_mask,
+            )
             portrait_info = {
                 "servant_id": servant["id"],
                 "name": servant["name"],
                 "class": servant["class"],
+                "zoom_mode": zoom_mode,
+                "card_scale": round(card_scale, 4),
                 "templates_loaded": len(tpls),
                 "templates_skipped": skipped,
                 "excluded_conflicting": excluded,

@@ -26,6 +26,7 @@ from servant_identity import (
     ListScrollTracker,
     SERVANT_FACE_DIR,
     collect_unique_servant_face_files,
+    detect_list_card_scale,
     find_confusable_servants,
     find_portrait_candidates,
     find_same_name_servants,
@@ -37,6 +38,7 @@ from servant_identity import (
     resolve_servant,
     score_templates_near_point,
     servant_name_patterns,
+    skill_portrait_mask,
 )
 
 # Structural allowlist of node prefixes permitted for F1 execution.
@@ -69,7 +71,8 @@ DEFAULT_ENTRY_TIMEOUT_S = 10.0
 DEFAULT_DETAIL_TIMEOUT_S = 10.0
 DEFAULT_POLL_INTERVAL_S = 0.25
 MAX_ENTRY_CHECKS = 12
-DEFAULT_DETAIL_PORTRAIT_ROI = (40, 140, 340, 520)
+DEFAULT_DETAIL_PORTRAIT_ROI = (40, 120, 335, 480)
+DETAIL_STANDING_FACE_SCALE = 0.60
 
 
 @dataclass(frozen=True)
@@ -271,6 +274,7 @@ class SkillServantSelector:
         self._face_base_dir = face_base_dir
         self.sx = 1.0
         self.sy = 1.0
+        self.card_scale = 1.0
         self._screenshots = 0
         self._recognition_ms = 0.0
 
@@ -359,10 +363,11 @@ class SkillServantSelector:
 
     def _is_already_selected(self, image, candidate):
         x, y = candidate.x, candidate.y
-        label_left = max(self._px(60), x - self._px(100))
-        label_top = min(self._py(610), y + self._py(30))
-        roi_h = min(self._py(110), max(0, image.shape[0] - label_top))
-        roi_w = min(self._px(200), max(0, image.shape[1] - label_left))
+        cs = self.card_scale
+        label_left = max(self._px(60), x - self._px(100 * cs))
+        label_top = min(self._py(610), y + self._py(30 * cs))
+        roi_h = min(self._py(110 * cs), max(0, image.shape[0] - label_top))
+        roi_w = min(self._px(200 * cs), max(0, image.shape[1] - label_left))
         if roi_h <= 0 or roi_w <= 0:
             return False
         hit = self._reco(ALREADY_SELECTED_NODE, image, {
@@ -448,29 +453,76 @@ class SkillServantSelector:
             time.sleep(DEFAULT_POLL_INTERVAL_S)
         return None
 
-    def _verify_detail_same_name_portrait(self, detail_img, templates, same_name_peers, get_competitors, config, report):
+    def _verify_detail_same_name_portrait(
+        self, detail_img, templates, same_name_peers, get_competitors, config, report,
+        *, face_files=(), catalog=None,
+    ):
         """Require independent detail-page visual proof whenever same-name peers exist."""
         if not same_name_peers:
             return True
         t0 = time.perf_counter()
+        active_scale = self.card_scale
+        active_templates = templates
         result = find_portrait_candidates(
             detail_img,
-            templates,
+            active_templates,
             roi=config.detail_portrait_roi,
             sx=self.sx,
             sy=self.sy,
             plain_threshold=config.plain_threshold,
             masked_threshold=config.masked_threshold,
             min_score_margin=config.min_score_margin,
+            mask_fn=portrait_mask,
         )
+        # Real CN skill detail page shows standing saint graph where face matches ~0.60x.
+        if (not result.candidates) and face_files and abs(active_scale - DETAIL_STANDING_FACE_SCALE) > 0.05:
+            detail_tpls, _ = load_scaled_portraits(
+                face_files,
+                self._face_dir,
+                self._face_base_dir,
+                self.sx * DETAIL_STANDING_FACE_SCALE,
+                self.sy * DETAIL_STANDING_FACE_SCALE,
+            )
+            if detail_tpls:
+                result = find_portrait_candidates(
+                    detail_img,
+                    detail_tpls,
+                    roi=config.detail_portrait_roi,
+                    sx=self.sx,
+                    sy=self.sy,
+                    plain_threshold=config.plain_threshold,
+                    masked_threshold=config.masked_threshold,
+                    cluster_radius_px=max(16, int(round(48 * DETAIL_STANDING_FACE_SCALE))),
+                    min_score_margin=config.min_score_margin,
+                    mask_fn=portrait_mask,
+                )
+                if result.candidates:
+                    active_scale = DETAIL_STANDING_FACE_SCALE
+                    active_templates = detail_tpls
         self._recognition_ms += (time.perf_counter() - t0) * 1000.0
         if not result.candidates or result.ambiguous_similarity:
             report.status = "unverified_identity"
             report.reason = "存在同名从者，但详情页缺少可区分目标内部 ID 的视觉证据，已拒绝自动核实（请手选）"
             return False
-        competitor_templates = get_competitors()
+        if abs(active_scale - self.card_scale) > 0.05 and catalog is not None:
+            comp_files = []
+            for peer in same_name_peers:
+                peer_owned, _ = collect_unique_servant_face_files(
+                    peer, self._face_dir, self._face_base_dir, catalog=catalog
+                )
+                comp_files.extend(peer_owned)
+            competitor_templates, _ = load_scaled_portraits(
+                list(dict.fromkeys(comp_files)),
+                self._face_dir,
+                self._face_base_dir,
+                self.sx * active_scale,
+                self.sy * active_scale,
+            )
+        else:
+            competitor_templates = get_competitors()
         kept, peer_ambiguous, peer_reason = self._disambiguate_candidates(
-            detail_img, result.candidates, same_name_peers, competitor_templates, config
+            detail_img, result.candidates, same_name_peers, competitor_templates, config,
+            mask_fn=portrait_mask, scale=active_scale,
         )
         if peer_ambiguous or len(kept) != 1:
             report.status = "unverified_identity"
@@ -481,7 +533,10 @@ class SkillServantSelector:
             return False
         return True
 
-    def _verify_identity(self, servant, config, report, *, templates=(), same_name_peers=(), get_competitors=None):
+    def _verify_identity(
+        self, servant, config, report,
+        *, templates=(), same_name_peers=(), get_competitors=None, face_files=(), catalog=None,
+    ):
         patterns_card = servant_name_patterns(servant, include_card_name=True)
         patterns_profile = servant_name_patterns(servant, include_card_name=False)
         if not patterns_profile:
@@ -538,7 +593,8 @@ class SkillServantSelector:
 
         if same_name_peers:
             if not self._verify_detail_same_name_portrait(
-                detail_img, templates, same_name_peers, get_competitors or (lambda: ()), config, report
+                detail_img, templates, same_name_peers, get_competitors or (lambda: ()), config, report,
+                face_files=face_files, catalog=catalog,
             ):
                 return False
             report.identity_verified = True
@@ -549,7 +605,10 @@ class SkillServantSelector:
         report.identity_source = name_source
         return True
 
-    def _disambiguate_candidates(self, frame, candidates, confusable_peers, competitor_templates, config):
+    def _disambiguate_candidates(
+        self, frame, candidates, confusable_peers, competitor_templates, config,
+        *, mask_fn=skill_portrait_mask, scale=None,
+    ):
         """Compare matched candidates against confusable same-name / alias-conflict peers.
 
         Returns (kept_candidates, is_ambiguous, reason).
@@ -569,6 +628,8 @@ class SkillServantSelector:
             return list(candidates), False, ""
 
         kept = []
+        active_scale = self.card_scale if scale is None else scale
+        patch_radius = max(48, int(round(110 * active_scale)))
         t0 = time.perf_counter()
         try:
             for cand in candidates:
@@ -579,7 +640,9 @@ class SkillServantSelector:
                     cand.y,
                     sx=self.sx,
                     sy=self.sy,
+                    patch_radius_px=patch_radius,
                     masked_threshold=config.masked_threshold,
+                    mask_fn=mask_fn,
                 )
                 comp_threshold = config.masked_threshold if comp_masked else config.plain_threshold
                 if comp_score >= cand.score + config.min_score_margin and comp_score >= comp_threshold:
@@ -641,13 +704,14 @@ class SkillServantSelector:
             if orig_tpl is None or new_tpl is None:
                 return False, "操作前复核模板无法对应原候选，已取消操作"
             t0 = time.perf_counter()
+            patch_radius = max(48, int(round(110 * self.card_scale)))
             orig_score, _, _ = score_templates_near_point(
                 confirm_frame, [(last_hit_rec.template, orig_tpl)], target.x, target.y,
-                sx=self.sx, sy=self.sy,
+                sx=self.sx, sy=self.sy, patch_radius_px=patch_radius, mask_fn=skill_portrait_mask,
             )
             new_score, _, _ = score_templates_near_point(
                 confirm_frame, [(target.template, new_tpl)], target.x, target.y,
-                sx=self.sx, sy=self.sy,
+                sx=self.sx, sy=self.sy, patch_radius_px=patch_radius, mask_fn=skill_portrait_mask,
             )
             self._recognition_ms += (time.perf_counter() - t0) * 1000.0
             if new_score - orig_score > 0.005:
@@ -658,8 +722,8 @@ class SkillServantSelector:
 
         # Direct masked card-patch comparison between last_hit_image and confirm_frame.
         if last_hit_image is not None and confirm_frame is not None:
-            half_w = max(20, self._px(79))
-            half_h = max(20, self._py(79))
+            half_w = max(20, self._px(79 * self.card_scale))
+            half_h = max(20, self._py(79 * self.card_scale))
             lh, lw = last_hit_image.shape[:2]
             ch, cw = confirm_frame.shape[:2]
             lx0, ly0 = max(0, last_hit_rec.x - half_w), max(0, last_hit_rec.y - half_h)
@@ -676,7 +740,7 @@ class SkillServantSelector:
             if ph >= 32 and pw >= 32 and region.shape[0] >= ph and region.shape[1] >= pw:
                 t0 = time.perf_counter()
                 if ph == pw:
-                    res = cv2.matchTemplate(region, patch, cv2.TM_CCOEFF_NORMED, mask=portrait_mask(pw, ph))
+                    res = cv2.matchTemplate(region, patch, cv2.TM_CCOEFF_NORMED, mask=skill_portrait_mask(pw, ph))
                     res[~np.isfinite(res)] = -1.0
                 else:
                     res = cv2.matchTemplate(region, patch, cv2.TM_CCOEFF_NORMED)
@@ -704,7 +768,7 @@ class SkillServantSelector:
 
     def _select_and_verify(
         self, servant, unique_hit, is_current, config, report,
-        *, templates=(), same_name_peers=(), get_competitors=None,
+        *, templates=(), same_name_peers=(), get_competitors=None, face_files=(), catalog=None,
     ):
         if is_current:
             ok = self._run_step(
@@ -718,6 +782,7 @@ class SkillServantSelector:
             if not self._verify_identity(
                 servant, config, report,
                 templates=templates, same_name_peers=same_name_peers, get_competitors=get_competitors,
+                face_files=face_files, catalog=catalog,
             ):
                 return False
             report.status = "already_selected"
@@ -741,6 +806,7 @@ class SkillServantSelector:
         if not self._verify_identity(
             servant, config, report,
             templates=templates, same_name_peers=same_name_peers, get_competitors=get_competitors,
+            face_files=face_files, catalog=catalog,
         ):
             return False
         report.status = "selected"
@@ -843,16 +909,21 @@ class SkillServantSelector:
             image = top_img
             reused_verified_frame = True
 
-            # 4. Load ONLY target servant's uniquely owned face templates.
+            # 4. Detect active list icon density (read-only, zero clicks) and load ONLY target servant's
+            # uniquely owned face templates at the matching pixel scale.
             # Competitor templates (small same-name / alias / precomputed lookalike set)
             # are lazy-loaded only if a candidate actually hits on screen.
+            self.card_scale, _zoom_mode = detect_list_card_scale(top_img, self.sx, self.sy)
+            tpl_sx = self.sx * self.card_scale
+            tpl_sy = self.sy * self.card_scale
+            cluster_radius = max(16, int(round(48 * self.card_scale)))
             self._init_dirs()
             t_load = time.perf_counter()
             face_files, _excluded_files = collect_unique_servant_face_files(
                 servant, self._face_dir, self._face_base_dir, catalog=catalog
             )
             templates, skipped = load_scaled_portraits(
-                face_files, self._face_dir, self._face_base_dir, self.sx, self.sy
+                face_files, self._face_dir, self._face_base_dir, tpl_sx, tpl_sy
             )
             same_name_peers = find_same_name_servants(servant, catalog)
             confusable_peers = find_confusable_servants(servant, catalog)
@@ -877,7 +948,7 @@ class SkillServantSelector:
                         comp_files.extend(peer_owned)
                     comp_files = list(dict.fromkeys(comp_files))
                     comp_tpls, _ = load_scaled_portraits(
-                        comp_files, self._face_dir, self._face_base_dir, self.sx, self.sy
+                        comp_files, self._face_dir, self._face_base_dir, tpl_sx, tpl_sy
                     )
                     report.template_load_ms = round(
                         report.template_load_ms + (time.perf_counter() - t_c) * 1000.0, 3
@@ -956,7 +1027,9 @@ class SkillServantSelector:
                         sy=self.sy,
                         plain_threshold=config.plain_threshold,
                         masked_threshold=config.masked_threshold,
+                        cluster_radius_px=cluster_radius,
                         min_score_margin=config.min_score_margin,
+                        mask_fn=skill_portrait_mask,
                     )
                     self._recognition_ms += (time.perf_counter() - t_match) * 1000.0
 
@@ -1121,7 +1194,9 @@ class SkillServantSelector:
                 sy=self.sy,
                 plain_threshold=config.plain_threshold,
                 masked_threshold=config.masked_threshold,
+                cluster_radius_px=cluster_radius,
                 min_score_margin=config.min_score_margin,
+                mask_fn=skill_portrait_mask,
             )
             self._recognition_ms += (time.perf_counter() - t_recheck) * 1000.0
             if recheck.candidates and confusable_peers:
@@ -1155,6 +1230,7 @@ class SkillServantSelector:
             self._select_and_verify(
                 servant, target, target_is_current, config, report,
                 templates=templates, same_name_peers=same_name_peers, get_competitors=get_competitors,
+                face_files=face_files, catalog=catalog,
             )
             return self._finish(report, started_at)
 

@@ -382,6 +382,64 @@ def portrait_mask(width, height):
     return mask
 
 
+def skill_portrait_mask(width, height):
+    """Exclude fixed CN active-skill list UI overlays including centered 「可以强化」 text."""
+    mask = np.ones((height, width), dtype=np.uint8)
+    for left, top, right, bottom in (
+        (0, 0, 46, 44),       # 职阶
+        (48, 0, 158, 34),     # 新！+ 等级XX/XX
+        (0, 52, 15, 96),      # 锁
+        (24, 66, 136, 101),   # 技能列表居中「可以强化」文字
+        (62, 105, 158, 120),  # 技能等级 X/X/X / 再临标记
+        (0, 120, 158, 158),   # 底部星级/圣杯/卸除
+    ):
+        mask[round(top * height / 158):round(bottom * height / 158),
+             round(left * width / 158):round(right * width / 158)] = 0
+    return mask
+
+
+# Reuses upstream 整理礼物盒 icon-size button templates (zero clicks, read-only).
+LIST_ZOOM_BUTTON_ROI = (0, 620, 80, 100)
+LIST_ZOOM_SPECS = (
+    ("small", "图标缩放按钮小.png", 111.0 / 158.0),   # 7 columns, 111x111 on 1280x720 (real CN verified)
+    ("medium", "图标缩放按钮中.png", 130.0 / 158.0),  # 6 columns, ~130x130 on 1280x720
+    ("large", "图标缩放按钮大.png", 1.0),             # 5 columns, 158x158 on 1280x720 (real CN verified)
+)
+
+
+def detect_list_card_scale(image, sx=1.0, sy=1.0, *, box_dir=None, threshold=0.85):
+    """Detect active servant-list icon density read-only from the bottom-left zoom button.
+
+    Returns (card_scale, mode_name). Falls back to (1.0, 'default') when the zoom button
+    is not present (e.g. cropped offline test frames).
+    """
+    if image is None or image.size == 0:
+        return 1.0, "default"
+    directory = box_dir or resolve_resource_subdir("base", "整理礼物盒")
+    if not directory:
+        return 1.0, "default"
+    region, _, _ = _crop_roi(image, LIST_ZOOM_BUTTON_ROI, sx, sy)
+    if region is None:
+        return 1.0, "default"
+    best_score = -1.0
+    best_result = (1.0, "default")
+    for mode_name, filename, scale_val in LIST_ZOOM_SPECS:
+        tpl = read_tpl(os.path.join(directory, filename))
+        if tpl is None:
+            continue
+        tw = max(1, int(round(tpl.shape[1] * sx)))
+        th = max(1, int(round(tpl.shape[0] * sy)))
+        if tw != tpl.shape[1] or th != tpl.shape[0]:
+            tpl = cv2.resize(tpl, (tw, th))
+        if region.shape[0] < th or region.shape[1] < tw:
+            continue
+        score = float(cv2.minMaxLoc(cv2.matchTemplate(region, tpl, cv2.TM_CCOEFF_NORMED))[1])
+        if score >= threshold and score > best_score:
+            best_score = score
+            best_result = (scale_val, mode_name)
+    return best_result
+
+
 def _crop_roi(img, roi, sx, sy):
     if roi is None:
         return img, 0, 0
@@ -430,7 +488,9 @@ def _extract_peaks(score_map, ox, oy, tw, th, name, masked, min_score, max_peaks
     return peaks
 
 
-def _search_pass(region, ox, oy, templates, *, masked, threshold, runner_up_floor, radius_x, radius_y):
+def _search_pass(
+    region, ox, oy, templates, *, masked, threshold, runner_up_floor, radius_x, radius_y, mask_fn=portrait_mask
+):
     best_score = -1.0
     best_template = ""
     all_peaks = []
@@ -442,7 +502,7 @@ def _search_pass(region, ox, oy, templates, *, masked, threshold, runner_up_floo
             # Non-square partial CN crops only apply to plain matching.
             continue
         if masked:
-            scores = cv2.matchTemplate(region, tpl, cv2.TM_CCOEFF_NORMED, mask=portrait_mask(tw, th))
+            scores = cv2.matchTemplate(region, tpl, cv2.TM_CCOEFF_NORMED, mask=mask_fn(tw, th))
             scores[~np.isfinite(scores)] = -1.0
         else:
             scores = cv2.matchTemplate(region, tpl, cv2.TM_CCOEFF_NORMED)
@@ -470,6 +530,7 @@ def find_portrait_candidates(
     cluster_radius_px=48,
     min_score_margin=0.05,
     runner_up_floor=None,
+    mask_fn=portrait_mask,
 ):
     """Find all distinct portrait matches in ROI, detecting duplicates and close lookalikes.
 
@@ -498,7 +559,7 @@ def find_portrait_candidates(
         m_above, m_best, m_tpl, m_ru = _search_pass(
             region, ox, oy, square_tpls,
             masked=True, threshold=masked_threshold, runner_up_floor=m_floor,
-            radius_x=radius_x, radius_y=radius_y,
+            radius_x=radius_x, radius_y=radius_y, mask_fn=mask_fn,
         )
         if m_best > best_score:
             best_score, best_template = m_best, m_tpl
@@ -565,6 +626,7 @@ def score_templates_near_point(
     sy=1.0,
     patch_radius_px=110,
     masked_threshold=DEFAULT_MASKED_FACE_THRESHOLD,
+    mask_fn=portrait_mask,
 ):
     """Score competitor templates only within a tight local patch around (cx, cy).
 
@@ -589,7 +651,7 @@ def score_templates_near_point(
         if patch.shape[0] < th or patch.shape[1] < tw:
             continue
         if tw == th:
-            res_m = cv2.matchTemplate(patch, tpl, cv2.TM_CCOEFF_NORMED, mask=portrait_mask(tw, th))
+            res_m = cv2.matchTemplate(patch, tpl, cv2.TM_CCOEFF_NORMED, mask=mask_fn(tw, th))
             res_m[~np.isfinite(res_m)] = -1.0
             _, val_m, _, _ = cv2.minMaxLoc(res_m)
             if val_m >= masked_threshold and val_m > best_score:

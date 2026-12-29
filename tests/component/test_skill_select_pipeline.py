@@ -21,9 +21,11 @@ from maa.resource import Resource
 from maa.tasker import Tasker
 
 ROOT = Path(__file__).resolve().parents[2]
-CUSTOM_DIR = ROOT / "agent" / "custom"
-if str(CUSTOM_DIR) not in sys.path:
-    sys.path.insert(0, str(CUSTOM_DIR))
+AGENT_DIR = ROOT / "agent"
+CUSTOM_DIR = AGENT_DIR / "custom"
+for _path in (str(AGENT_DIR), str(CUSTOM_DIR)):
+    if _path not in sys.path:
+        sys.path.insert(0, _path)
 
 with patch.object(AgentServer, "custom_action", lambda *args: lambda cls: cls):
     from skill_select_action import ALLOWED_NODE_NAMES

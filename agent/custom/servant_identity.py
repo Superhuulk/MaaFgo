@@ -6,6 +6,7 @@ and the isolated F1 active-skill servant selection validator (skill_select_actio
 Contains no game actions, clicks, or resource-consumption logic.
 """
 from dataclasses import dataclass
+import hashlib
 import json
 import os
 import re
@@ -227,13 +228,84 @@ def collect_servant_face_files(servant, primary_dir, base_dir=None):
     return [rel for rel in ordered if resolve_face_path(rel, primary_dir, base_dir) is not None]
 
 
-def load_scaled_portraits(face_files, primary_dir, base_dir, sx=1.0, sy=1.0):
+def _norm_compare_name(value):
+    return re.sub(r"[\s·・･•.．\[\]【】〔〕()（）\-－—–−ー]", "", unicodedata.normalize("NFKC", str(value or ""))).lower()
+
+
+def find_confusable_servants(servant, catalog):
+    """Return the small subset of other catalog entries confusable with servant.
+
+    Includes servants sharing the same normalized CN/JP name, colliding aliases,
+    or shared declared image filenames. Never scans unrelated servants.
+    """
+    sid = str(servant.get("id", "")).strip()
+    names = {
+        _norm_compare_name(n)
+        for n in (servant.get("name"), servant.get("name_jp"), servant.get("card_name"))
+        if n
+    }
+    aliases = {str(a) for a in (servant.get("aliases") or [])}
+    images = set(servant.get("images") or [])
+    peers = []
+    for other in (catalog or {}).get("servants") or []:
+        oid = str(other.get("id", "")).strip()
+        if not oid or oid == sid:
+            continue
+        other_names = {
+            _norm_compare_name(n)
+            for n in (other.get("name"), other.get("name_jp"), other.get("card_name"))
+            if n
+        }
+        other_aliases = {str(a) for a in (other.get("aliases") or [])}
+        other_images = set(other.get("images") or [])
+        if (
+            (names & other_names)
+            or (oid in aliases)
+            or (sid in other_aliases)
+            or bool(images & other_images)
+        ):
+            peers.append(other)
+    return peers
+
+
+def collect_unique_servant_face_files(servant, primary_dir, base_dir=None, *, catalog=None):
+    """Collect face files uniquely owned by servant, excluding templates owned by other standalone IDs.
+
+    Returns (owned_files, excluded_files).
+    """
+    all_files = collect_servant_face_files(servant, primary_dir, base_dir)
+    if not catalog:
+        return all_files, []
+    sid = str(servant.get("id", "")).strip()
+    own_prefix = sid[:-2] if len(sid) > 2 else sid
+    other_prefixes = {
+        (oid[:-2] if len(oid) > 2 else oid)
+        for other in (catalog.get("servants") or [])
+        for oid in (str(other.get("id", "")).strip(),)
+        if oid and oid != sid
+    }
+    owned, excluded = [], []
+    for rel in all_files:
+        filename = os.path.basename(rel)
+        match = _FACE_FILENAME_RE.match(filename)
+        prefix = match.group(1) if match else ""
+        if prefix and prefix != own_prefix and prefix in other_prefixes:
+            excluded.append(rel)
+        else:
+            owned.append(rel)
+    return owned, excluded
+
+
+def load_scaled_portraits(face_files, primary_dir, base_dir, sx=1.0, sy=1.0, *, deduplicate=True):
     """Decode and resize only the target servant's face templates.
 
+    When deduplicate=True (default), drops pixel-identical scaled templates while
+    preserving the first canonical filename so redundant OpenCV passes are avoided.
     Returns (templates, skipped_count) where templates is [(rel_name, bgr_array), ...].
     """
     templates = []
     skipped = 0
+    seen_hashes = set()
     for name in face_files:
         path = resolve_face_path(name, primary_dir, base_dir)
         tpl = read_tpl(path) if path else None
@@ -244,6 +316,11 @@ def load_scaled_portraits(face_files, primary_dir, base_dir, sx=1.0, sy=1.0):
         th = max(1, int(tpl.shape[0] * sy))
         if tw != tpl.shape[1] or th != tpl.shape[0]:
             tpl = cv2.resize(tpl, (tw, th))
+        if deduplicate:
+            digest = (tpl.shape, tpl.dtype, hashlib.sha256(tpl.tobytes()).digest())
+            if digest in seen_hashes:
+                continue
+            seen_hashes.add(digest)
         templates.append((name, tpl))
     return templates, skipped
 
@@ -349,15 +426,16 @@ def find_portrait_candidates(
     sy=1.0,
     plain_threshold=DEFAULT_FACE_THRESHOLD,
     masked_threshold=DEFAULT_MASKED_FACE_THRESHOLD,
-    cluster_radius_px=24,
+    cluster_radius_px=48,
     min_score_margin=0.05,
     runner_up_floor=None,
 ):
     """Find all distinct portrait matches in ROI, detecting duplicates and close lookalikes.
 
-    Runs masked matching first for square portraits; if no square portrait meets
-    masked_threshold, falls back to plain full-template matching so non-square
-    regional overrides and unoccluded cards remain supported.
+    Evaluates square templates (masked pass first, falling back to plain if masked
+    finds nothing) AND non-square regional partial overrides (plain pass), then
+    merges and clusters all hits by physical card position so a masked hit never
+    hides a second card matched by a non-square partial crop.
     """
     region, ox, oy = _crop_roi(image, roi, sx, sy)
     if region is None or not templates:
@@ -365,22 +443,115 @@ def find_portrait_candidates(
     radius_x = max(1, int(round(cluster_radius_px * sx)))
     radius_y = max(1, int(round(cluster_radius_px * sy)))
 
-    for masked, threshold in ((True, masked_threshold), (False, plain_threshold)):
-        floor = threshold - min_score_margin if runner_up_floor is None else min(runner_up_floor, threshold)
-        above, best_score, best_template, runner_up = _search_pass(
-            region, ox, oy, templates,
-            masked=masked, threshold=threshold, runner_up_floor=floor,
+    square_tpls = [(n, t) for n, t in templates if t.shape[0] == t.shape[1]]
+    partial_tpls = [(n, t) for n, t in templates if t.shape[0] != t.shape[1]]
+
+    all_above = []
+    best_score = -1.0
+    best_template = ""
+    runner_ups = []
+    ambiguous_similarity = False
+
+    if square_tpls:
+        m_floor = masked_threshold - min_score_margin if runner_up_floor is None else min(runner_up_floor, masked_threshold)
+        m_above, m_best, m_tpl, m_ru = _search_pass(
+            region, ox, oy, square_tpls,
+            masked=True, threshold=masked_threshold, runner_up_floor=m_floor,
             radius_x=radius_x, radius_y=radius_y,
         )
-        if above:
-            ambiguous_similarity = (
-                len(above) == 1
-                and runner_up >= floor
-                and (above[0].score - runner_up) < min_score_margin
+        if m_best > best_score:
+            best_score, best_template = m_best, m_tpl
+        if m_above:
+            all_above.extend(m_above)
+            if m_ru >= 0:
+                runner_ups.append((m_ru, m_floor))
+            if len(m_above) == 1 and m_ru >= m_floor and (m_above[0].score - m_ru) < min_score_margin:
+                ambiguous_similarity = True
+        else:
+            p_floor = plain_threshold - min_score_margin if runner_up_floor is None else min(runner_up_floor, plain_threshold)
+            p_above, p_best, p_tpl, p_ru = _search_pass(
+                region, ox, oy, square_tpls,
+                masked=False, threshold=plain_threshold, runner_up_floor=p_floor,
+                radius_x=radius_x, radius_y=radius_y,
             )
-            return PortraitSearchResult(above, best_score, best_template, runner_up, ambiguous_similarity)
-        last = (best_score, best_template, runner_up)
-    return PortraitSearchResult((), last[0], last[1], last[2], False)
+            if p_best > best_score:
+                best_score, best_template = p_best, p_tpl
+            if p_above:
+                all_above.extend(p_above)
+                if p_ru >= 0:
+                    runner_ups.append((p_ru, p_floor))
+                if len(p_above) == 1 and p_ru >= p_floor and (p_above[0].score - p_ru) < min_score_margin:
+                    ambiguous_similarity = True
+
+    if partial_tpls:
+        p_floor = plain_threshold - min_score_margin if runner_up_floor is None else min(runner_up_floor, plain_threshold)
+        part_above, part_best, part_tpl, part_ru = _search_pass(
+            region, ox, oy, partial_tpls,
+            masked=False, threshold=plain_threshold, runner_up_floor=p_floor,
+            radius_x=radius_x, radius_y=radius_y,
+        )
+        if part_best > best_score:
+            best_score, best_template = part_best, part_tpl
+        if part_above:
+            all_above.extend(part_above)
+            if part_ru >= 0:
+                runner_ups.append((part_ru, p_floor))
+            if len(part_above) == 1 and part_ru >= p_floor and (part_above[0].score - part_ru) < min_score_margin:
+                ambiguous_similarity = True
+
+    merged = tuple(_cluster_peaks(all_above, radius_x, radius_y))
+    runner_up = max((score for score, _ in runner_ups), default=-1.0)
+    if merged:
+        best_score = max(best_score, merged[0].score)
+        best_template = merged[0].template
+    return PortraitSearchResult(merged, best_score, best_template, runner_up, ambiguous_similarity)
+
+
+def score_templates_near_point(
+    image,
+    templates,
+    cx,
+    cy,
+    *,
+    sx=1.0,
+    sy=1.0,
+    patch_radius_px=110,
+    masked_threshold=DEFAULT_MASKED_FACE_THRESHOLD,
+):
+    """Score competitor templates only within a tight local patch around (cx, cy).
+
+    Returns (best_score, best_template, best_masked).
+    """
+    if image is None or not templates:
+        return -1.0, "", False
+    h, w = image.shape[:2]
+    rx = max(20, int(round(patch_radius_px * sx)))
+    ry = max(20, int(round(patch_radius_px * sy)))
+    x0, y0 = max(0, cx - rx), max(0, cy - ry)
+    x1, y1 = min(w, cx + rx), min(h, cy + ry)
+    patch = image[y0:y1, x0:x1]
+    if patch.size == 0:
+        return -1.0, "", False
+
+    best_score = -1.0
+    best_tpl = ""
+    best_masked = False
+    for name, tpl in templates:
+        th, tw = tpl.shape[:2]
+        if patch.shape[0] < th or patch.shape[1] < tw:
+            continue
+        if tw == th:
+            res_m = cv2.matchTemplate(patch, tpl, cv2.TM_CCOEFF_NORMED, mask=portrait_mask(tw, th))
+            res_m[~np.isfinite(res_m)] = -1.0
+            _, val_m, _, _ = cv2.minMaxLoc(res_m)
+            if val_m >= masked_threshold and val_m > best_score:
+                best_score, best_tpl, best_masked = float(val_m), name, True
+                continue
+        res_p = cv2.matchTemplate(patch, tpl, cv2.TM_CCOEFF_NORMED)
+        _, val_p, _, _ = cv2.minMaxLoc(res_p)
+        if val_p > best_score:
+            best_score, best_tpl, best_masked = float(val_p), name, False
+    return best_score, best_tpl, best_masked
 
 
 class ListScrollTracker:

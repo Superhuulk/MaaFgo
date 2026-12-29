@@ -12,9 +12,11 @@ import numpy as np
 from maa.agent.agent_server import AgentServer
 
 ROOT = Path(__file__).resolve().parents[2]
-CUSTOM_DIR = ROOT / "agent" / "custom"
-if str(CUSTOM_DIR) not in sys.path:
-    sys.path.insert(0, str(CUSTOM_DIR))
+AGENT_DIR = ROOT / "agent"
+CUSTOM_DIR = AGENT_DIR / "custom"
+for _path in (str(AGENT_DIR), str(CUSTOM_DIR)):
+    if _path not in sys.path:
+        sys.path.insert(0, _path)
 
 import servant_identity as si
 
@@ -73,9 +75,35 @@ class ServantIdentityTests(unittest.TestCase):
         files = si.collect_servant_face_files(bb, cn_dir, base_dir)
         self.assertGreater(len(files), 0)
         self.assertTrue(all(name.startswith("servant_face/f_23001") for name in files))
-        templates, skipped = si.load_scaled_portraits(files, cn_dir, base_dir, 1.0, 1.0)
-        self.assertEqual(len(templates), len(files))
-        self.assertEqual(skipped, 0)
+        templates_raw, skipped_raw = si.load_scaled_portraits(files, cn_dir, base_dir, 1.0, 1.0, deduplicate=False)
+        templates_dedup, skipped = si.load_scaled_portraits(files, cn_dir, base_dir, 1.0, 1.0, deduplicate=True)
+        self.assertEqual(len(templates_raw), len(files))
+        self.assertEqual((skipped_raw, skipped), (0, 0))
+        self.assertLess(len(templates_dedup), len(templates_raw))
+
+    def test_square_and_partial_cn_override_on_same_frame_both_detected(self):
+        base_dir = str(ROOT / "assets/resource/base/image/servant_face")
+        cn_dir = str(ROOT / "assets/resource/cn/image/servant_face")
+        catalog = si.load_servant_catalog()
+        david = si.resolve_servant("200600", catalog=catalog)
+        files, _ = si.collect_unique_servant_face_files(david, cn_dir, base_dir, catalog=catalog)
+        templates, _ = si.load_scaled_portraits(files, cn_dir, base_dir, 1.0, 1.0)
+        square = si.read_tpl(si.resolve_face_path("servant_face/f_2006000.png", cn_dir, base_dir))
+        partial = si.read_tpl(si.resolve_face_path("servant_face/f_2006002.png", cn_dir, base_dir))
+        page = _make_list_page([(100, 230, square), (500, 250, partial)])
+        res = si.find_portrait_candidates(page, templates)
+        self.assertEqual(len(res.candidates), 2)
+
+    def test_unique_face_ownership_excludes_conflicting_standalone_alias(self):
+        base_dir = str(ROOT / "assets/resource/base/image/servant_face")
+        cn_dir = str(ROOT / "assets/resource/cn/image/servant_face")
+        catalog = si.load_servant_catalog()
+        s_main = si.resolve_servant("1002000", catalog=catalog)
+        owned, excluded = si.collect_unique_servant_face_files(s_main, cn_dir, base_dir, catalog=catalog)
+        self.assertTrue(all("1002100" not in f for f in owned))
+        self.assertTrue(any("1002100" in f for f in excluded))
+        peers = si.find_confusable_servants(s_main, catalog)
+        self.assertIn("1002100", [p["id"] for p in peers])
 
     def test_cn_partial_override_works_without_scanning_other_servants(self):
         base_dir = str(ROOT / "assets/resource/base/image/servant_face")
@@ -390,6 +418,59 @@ class SkillSelectActionTests(unittest.TestCase):
         report4 = selector4.run_selection({"servant_id": "2300100"})
         self.assertEqual(report4.status, "stopped")
         self.assertEqual(state4["clicks"], [])
+
+    def test_review_p1a_same_name_wrong_class_and_alias_collision_zero_clicks(self):
+        base_dir = str(ROOT / "assets/resource/base/image/servant_face")
+        cn_dir = str(ROOT / "assets/resource/cn/image/servant_face")
+        catalog = si.load_servant_catalog()
+        for target_id, shown_id, face_idx, expect_selected in (
+            ("501200", "501200", 0, True),
+            ("602800", "602800", 2, True),
+            ("501200", "602800", 2, False),
+            ("602800", "501200", 0, False),
+            ("1002000", "1002100", 0, False),
+        ):
+            with self.subTest(target=target_id, shown=shown_id):
+                shown = si.resolve_servant(shown_id, catalog=catalog)
+                img = si.read_tpl(si.resolve_face_path(shown["images"][face_idx], cn_dir, base_dir))
+                page = _make_list_page([(100, 200, img)])
+                selector, state, _ = self._make_selector([page] * 7, detail_frames={6})
+                selector._catalog = catalog
+                selector._face_dir = cn_dir
+                selector._face_base_dir = base_dir
+                with patch("skill_select_action.time.sleep"):
+                    report = selector.run_selection({"servant_id": target_id})
+                self.assertEqual(report.succeeded, expect_selected, report.reason)
+                self.assertEqual(len(state["clicks"]), int(expect_selected))
+
+    def test_review_p1b_static_local_duplicate_blank_gap_and_disabled_verify(self):
+        # Local change adding a 2nd copy (< 0.012 mean diff) on already_selected branch must reject.
+        one = _make_list_page([(100, 200, self.target_img)])
+        two = _make_list_page([(100, 200, self.target_img), (500, 200, self.target_img)])
+        selector, state, _ = self._make_selector(
+            [one, one, two, two, two, one], already_selected_at={1, 2, 3, 4}, detail_frames={5}
+        )
+        with patch("skill_select_action.time.sleep"):
+            report = selector.run_selection({"servant_id": "2300100"})
+        self.assertEqual(report.status, "ambiguous")
+        self.assertEqual(state["clicks"], [])
+
+        # Two hits separated by a blank page must NOT merge as scroll overlap.
+        p1 = _make_list_page([(100, 480, self.target_img)], bg_shift=240)
+        gap = _make_list_page([], bg_shift=320)
+        p2 = _make_list_page([(100, 240, self.target_img)], bg_shift=480)
+        selector2, state2, _ = self._make_selector([p1, p1, gap, p2, p2, p2, p2, p2, p2], detail_frames={8})
+        with patch("skill_select_action.time.sleep"):
+            report2 = selector2.run_selection({"servant_id": "2300100"})
+        self.assertEqual(report2.status, "ambiguous")
+        self.assertEqual(state2["clicks"], [])
+
+        # Disabling cross-page verification is forbidden and cannot obtain verified status.
+        selector3, state3, _ = self._make_selector([one, one, one, two], detail_frames={2})
+        report3 = selector3.run_selection({"servant_id": "2300100", "verify_cross_page_duplicates": False})
+        self.assertEqual(report3.status, "invalid_target")
+        self.assertFalse(report3.identity_verified)
+        self.assertEqual(state3["clicks"], [])
 
 
 if __name__ == "__main__":

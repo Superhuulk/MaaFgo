@@ -100,9 +100,8 @@ def _connect(device) -> AdbController:
 def _is_layout_calibrated() -> bool:
     pipeline_path = ROOT / "assets" / "resource" / "base" / "pipeline" / "技能选人验证.json"
     nodes = json.loads(pipeline_path.read_text(encoding="utf-8"))
-    list_attach = (nodes.get(sa.LIST_READY_NODE) or {}).get("attach") or {}
-    top_node = nodes.get(sa.LIST_TOP_NODE) or {}
-    return bool(list_attach.get("layout_calibrated")) and top_node.get("enabled", True) is True
+    ok, _ = sa.is_list_layout_calibrated(nodes.get(sa.LIST_READY_NODE), nodes.get(sa.LIST_TOP_NODE))
+    return ok
 
 
 def _probe_screen(
@@ -133,6 +132,15 @@ def _probe_screen(
     class ProbeAction(maa.custom_action.CustomAction):
         def run(self, context, argv):
             for name in PROBE_NODES:
+                if name == sa.LIST_TOP_NODE:
+                    top_data = context.get_node_data(name) or {}
+                    if top_data.get("enabled", True) is not True or not sa._has_real_recognition(top_data):
+                        node_hits[name] = {
+                            "hit": False,
+                            "uncalibrated": True,
+                            "reason": "顶部占位节点未启用或缺少实质识别规则",
+                        }
+                        continue
                 res = context.run_recognition(name, img)
                 if res and res.hit:
                     b = res.box
@@ -245,7 +253,9 @@ def main():
     parser.add_argument("--list-devices", action="store_true")
     parser.add_argument("--probe-only", action="store_true")
     parser.add_argument("--run", action="store_true")
-    parser.add_argument("--confirm-live", action="store_true", help="required for any live ADB access")
+    parser.add_argument(
+        "--confirm-live", action="store_true", help="required for --probe-only and --run live ADB access"
+    )
     parser.add_argument("--address", default=None)
     parser.add_argument("--servant-id", default=None)
     parser.add_argument("--max-pages", type=int, default=12)

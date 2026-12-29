@@ -126,6 +126,36 @@ class SelectionReport:
         return self.status in ("selected", "already_selected")
 
 
+def _has_real_recognition(node_data) -> bool:
+    """Return True only if node_data declares a concrete, non-DirectHit recognition rule."""
+    if not isinstance(node_data, dict):
+        return False
+    rec = node_data.get("recognition")
+    if isinstance(rec, str):
+        rec_type = rec
+    elif isinstance(rec, dict):
+        rec_type = rec.get("type")
+    else:
+        return False
+    return bool(rec_type) and rec_type != "DirectHit"
+
+
+def is_list_layout_calibrated(list_node, top_node) -> tuple[bool, str]:
+    """Single source of truth for whether list layout and top-of-list guard are calibrated."""
+    if not isinstance(list_node, dict) or not list_node:
+        return False, "缺少列表就绪节点配置，未标定"
+    attach = list_node.get("attach") or {}
+    if attach.get("layout_calibrated") is not True:
+        return False, "列表布局尚未标定（layout_calibrated 非布尔 true），禁止执行自动选人"
+    if not isinstance(top_node, dict) or not top_node:
+        return False, "缺少列表顶部核验节点（技能选人-列表在顶部），禁止执行自动选人"
+    if top_node.get("enabled", True) is not True:
+        return False, "列表顶部核验节点未启用（enabled 非布尔 true），禁止执行自动选人"
+    if not _has_real_recognition(top_node):
+        return False, "列表顶部核验节点缺少实质识别规则（禁止 DirectHit 占位），禁止执行自动选人"
+    return True, ""
+
+
 def _parse_bool(value, default=False):
     if value is None:
         return default
@@ -761,6 +791,14 @@ class SkillServantSelector:
             if image is None:
                 return self._finish(report, started_at)
 
+            # 1b. Require calibrated list layout and real top-of-list guard before any action.
+            top_node = self._context.get_node_data(LIST_TOP_NODE) or {}
+            calibrated, cal_reason = is_list_layout_calibrated(list_node, top_node)
+            if not calibrated:
+                report.status = "ambiguous"
+                report.reason = cal_reason
+                return self._finish(report, started_at)
+
             # 2. Optional class/rarity filter (opt-in until CN skill list filter UI is verified).
             if config.apply_filter:
                 try:
@@ -778,26 +816,30 @@ class SkillServantSelector:
                     return self._finish(report, started_at)
                 image = None
 
-            # 3. Reset list to top and verify top-of-list guard when calibrated/enabled.
-            if config.reset_to_top:
-                if not self._run_step("技能选人-列表回顶", "技能选人-列表回顶完成",
-                                      reset=("技能选人-列表回顶执行",)):
-                    report.status = "stopped" if self._stopping() else "error"
-                    report.reason = "任务已取消" if self._stopping() else "未能将技能选人列表复位到顶部，已停止"
-                    return self._finish(report, started_at)
-                image = None
-                top_node = self._context.get_node_data(LIST_TOP_NODE) or {}
-                if top_node and top_node.get("enabled", True) is True:
-                    top_img = self._shot()
-                    if top_img is None or self._stopping():
-                        report.status = "stopped" if self._stopping() else "error"
-                        report.reason = "任务已取消" if self._stopping() else "回顶核验截图失败"
-                        return self._finish(report, started_at)
-                    if not self._reco(LIST_TOP_NODE, top_img):
-                        report.status = "ambiguous"
-                        report.reason = "回顶后未能确认列表位于顶部，无法排除上方存在多副本，已停止（请手动回到顶部或手选）"
-                        return self._finish(report, started_at)
-                    image = top_img
+            # 3. Reset list to top and verify top-of-list guard on the same frame reused as page 0.
+            if not self._run_step("技能选人-列表回顶", "技能选人-列表回顶完成",
+                                  reset=("技能选人-列表回顶执行",)):
+                report.status = "stopped" if self._stopping() else "error"
+                report.reason = "任务已取消" if self._stopping() else "未能将技能选人列表复位到顶部，已停止"
+                return self._finish(report, started_at)
+            top_img = self._shot()
+            if top_img is None or self._stopping():
+                report.status = "stopped" if self._stopping() else "error"
+                report.reason = "任务已取消" if self._stopping() else "回顶核验截图失败"
+                return self._finish(report, started_at)
+            if not self._is_skill_list(top_img):
+                report.status = "stopped" if self._stopping() else "wrong_page"
+                report.reason = "任务已取消" if self._stopping() else "回顶后页面不再是主动技能选人列表，已停止"
+                return self._finish(report, started_at)
+            if not self._reco(LIST_TOP_NODE, top_img):
+                report.status = "stopped" if self._stopping() else "ambiguous"
+                report.reason = (
+                    "任务已取消"
+                    if self._stopping()
+                    else "回顶后未能确认列表位于顶部，无法排除上方存在多副本，已停止（请手动回到顶部或手选）"
+                )
+                return self._finish(report, started_at)
+            image = top_img
 
             # 4. Load ONLY target servant's uniquely owned face templates.
             # Competitor templates (small same-name / alias / precomputed lookalike set)

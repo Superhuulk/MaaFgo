@@ -364,6 +364,8 @@ class SkillSelectPipelineTests(unittest.TestCase):
             probe = cli._probe_screen(tasker, resource, controller, "200600", None)
             self.assertTrue(probe["business_succeeded"])
             self.assertEqual(set(probe["nodes"]), set(cli.PROBE_NODES))
+            self.assertFalse(probe["nodes"]["技能选人-列表在顶部"]["hit"])
+            self.assertTrue(probe["nodes"]["技能选人-列表在顶部"]["uncalibrated"])
             self.assertEqual(controller.inputs, [])
 
             run_out = cli._run_live_selection(tasker, resource, {

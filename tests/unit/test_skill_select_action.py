@@ -198,7 +198,9 @@ class SkillSelectActionTests(unittest.TestCase):
 
         def get_node_data(name):
             if name == ssa.LIST_READY_NODE:
-                return {"attach": {"list_roi": [60, 171, 935, 549]}}
+                return {"attach": {"list_roi": [60, 171, 935, 549], "layout_calibrated": True}}
+            if name == ssa.LIST_TOP_NODE:
+                return {"enabled": True, "recognition": {"type": "TemplateMatch", "param": {"template": ["synthetic.png"]}}}
             return {}
 
         def run_recognition(node, image, pipeline_override=None):
@@ -208,6 +210,8 @@ class SkillSelectActionTests(unittest.TestCase):
             if node == ssa.LIST_READY_NODE:
                 if idx in not_list_frames or (detail_frames and idx in detail_frames):
                     return NS(hit=False)
+                return NS(hit=True)
+            if node == ssa.LIST_TOP_NODE:
                 return NS(hit=True)
             if node == ssa.DETAIL_READY_NODE:
                 return NS(hit=bool(detail_frames and idx in detail_frames))
@@ -477,6 +481,28 @@ class SkillSelectActionTests(unittest.TestCase):
         self.assertEqual(report4.status, "invalid_target")
         self.assertFalse(report4.identity_verified)
         self.assertEqual(state4["clicks"], [])
+
+        # Uncalibrated layout or missing/placeholder top node must stop in execution layer with zero actions.
+        for bad_list, bad_top in (
+            ({"attach": {"list_roi": [60, 171, 935, 549], "layout_calibrated": False}},
+             {"enabled": True, "recognition": {"type": "TemplateMatch"}}),
+            ({"attach": {"list_roi": [60, 171, 935, 549], "layout_calibrated": "false"}},
+             {"enabled": True, "recognition": {"type": "TemplateMatch"}}),
+            ({"attach": {"list_roi": [60, 171, 935, 549], "layout_calibrated": True}},
+             {"enabled": False, "recognition": {"type": "TemplateMatch"}}),
+            ({"attach": {"list_roi": [60, 171, 935, 549], "layout_calibrated": True}},
+             {"enabled": True, "recognition": {"type": "DirectHit"}}),
+            ({"attach": {"list_roi": [60, 171, 935, 549], "layout_calibrated": True}}, {}),
+        ):
+            sel_bad, st_bad, ctx_bad = self._make_selector([one] * 5, detail_frames={4})
+            ctx_bad.get_node_data = lambda name, bl=bad_list, bt=bad_top: (
+                bl if name == ssa.LIST_READY_NODE else bt if name == ssa.LIST_TOP_NODE else {}
+            )
+            rep_bad = sel_bad.run_selection({"servant_id": "2300100"})
+            self.assertEqual(rep_bad.status, "ambiguous")
+            self.assertFalse(rep_bad.identity_verified)
+            self.assertEqual(st_bad["clicks"], [])
+            self.assertEqual(st_bad["steps"], [])
 
     def test_review2_p1a_detail_same_name_mismatch_and_visual_lookalikes(self):
         base_dir = str(ROOT / "assets/resource/base/image/servant_face")

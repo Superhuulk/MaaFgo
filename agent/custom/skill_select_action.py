@@ -139,30 +139,7 @@ def read_skill_levels_readonly(context, detail_img, *, sx=1.0, sy=1.0):
         texts = [t for t in texts if t]
         joined = " ".join(texts).strip()
         raws.append(joined)
-        if not texts:
-            levels.append(None)
-            continue
-        # Extract from every trusted filtered item first; only fall back to joined
-        # fragments (e.g. ['等级', '4/10']) when no individual item contained a level.
-        found = []
-        invalid = False
-        for t in texts:
-            item_levels = _extract_skill_levels_from_text(t)
-            if item_levels is None:
-                invalid = True
-                break
-            found.extend(item_levels)
-        if invalid:
-            levels.append(None)
-            continue
-        if not found and len(texts) > 1:
-            joined_levels = _extract_skill_levels_from_text(joined)
-            if joined_levels is None:
-                levels.append(None)
-                continue
-            found.extend(joined_levels)
-        unique = set(found)
-        levels.append(next(iter(unique)) if len(unique) == 1 else None)
+        levels.append(parse_skill_level_text(joined) if joined else None)
     return tuple(levels), tuple(raws)
 
 

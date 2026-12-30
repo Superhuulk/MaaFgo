@@ -823,6 +823,8 @@ class SkillSelectActionTests(unittest.TestCase):
             ("invalid", make_ocr("等级 11/10"), None),
             ("conflict", make_ocr("等级 4/10", "等级 7/10"), None),
             ("reversed", make_ocr("等级 7/10", "等级 4/10"), None),
+            ("split_conflict_after", make_ocr("等级 4/10", "等级", "7/10"), None),
+            ("split_conflict_before", make_ocr("等级", "4/10", "等级 7/10"), None),
             ("two_in_one", make_ocr("等级 4/10 等级 7/10"), None),
             ("below_filter", make_ocr("等级 4/10", hit=False, score=0.02), None),
             (

@@ -852,8 +852,14 @@ class SkillSelectActionTests(unittest.TestCase):
                     idx["i"] += 1
                     return out
 
-                levels, _ = ssa.read_skill_levels_readonly(NS(run_recognition_direct=direct), object())
+                states, levels, _ = ssa.read_skill_slots_readonly(NS(run_recognition_direct=direct), object())
                 self.assertEqual(levels, (expected, 6, 10))
+                if label == "locked":
+                    self.assertEqual(states[0], "locked")
+                elif expected is None:
+                    self.assertEqual(states[0], "unreadable")
+                else:
+                    self.assertEqual(states[0], "level")
 
     def test_p1_entry_wait_failure_and_action_internal_retry_abort(self):
         page = _make_list_page([(100, 200, self.target_img)])
@@ -1054,6 +1060,75 @@ class SkillSelectActionTests(unittest.TestCase):
         self.assertEqual(rep_bad.status, "invalid_plan")
         self.assertEqual(rep_bad.screenshots, 0)
         self.assertEqual(state_bad["clicks"], [])
+
+    def test_f2_profile_fallback_binds_post_profile_detail_frame_not_stale_detail(self):
+        page = _make_list_page([(100, 200, self.target_img)])
+        frame_a = _make_list_page([(100, 200, self.target_img)])  # target inside detail_portrait_roi
+        frame_b = _make_list_page([(500, 200, self.other_img)])   # other outside detail_portrait_roi
+        frame_a[0, 0] = 10
+        frame_b[0, 0] = 20
+
+        def who(img):
+            return "A" if int(img[0, 0, 0]) == 10 else "B"
+
+        t_nodes = {}
+        for idx, k in enumerate((6, 9, 1), 1):
+            t_nodes[f"自动强化-等级识别{idx}-1"] = {"recognition": {"param": {"expected": [str(v) for v in range(k, 11)]}}}
+            t_nodes[f"自动强化-等级识别{idx}-2"] = {
+                "recognition": {"param": {"expected": [f"Lv. {k}/10", *[f"{v}/10" for v in range(k, 11)]]}}
+            }
+
+        def run_profile_case(detail_before, profile_img, detail_after, expect_lvl):
+            frames = [page] * 6 + [detail_before, profile_img, detail_after]
+            _, _, ctx = self._make_selector(frames, detail_frames={6, 8})
+            orig_get = ctx.get_node_data
+            orig_reco = ctx.run_recognition
+            ctx.get_node_data = lambda n: t_nodes.get(n) or orig_get(n)
+            reads = []
+
+            def reco(node, image, pipeline_override=None):
+                if node == ssa.CARD_NAME_NODE:
+                    return NS(hit=False)
+                if node == ssa.PROFILE_NAME_NODE:
+                    return NS(hit=(who(image) == "A"))
+                return orig_reco(node, image, pipeline_override=pipeline_override)
+
+            def direct(method, param, image):
+                reads.append(who(image))
+                lvl = 5 if who(image) == "A" else 4
+                row = NS(text=f"等级{lvl}/10", score=0.99)
+                return NS(hit=True, all_results=[row], filtered_results=[row])
+
+            ctx.run_recognition = reco
+            ctx.run_recognition_direct = direct
+            pre = ssa.SkillUpgradePrechecker(
+                ctx, catalog=self.catalog, face_dir=str(self.face_dir), face_base_dir=str(self.face_dir)
+            )
+            attach = {
+                "servant_id": "2300100",
+                "expected_skill_1": expect_lvl,
+                "expected_skill_2": expect_lvl,
+                "expected_skill_3": expect_lvl,
+            }
+            with patch("skill_select_action.time.sleep"):
+                return pre.run_precheck(attach), reads
+
+        # Stale detail B, profile A, post-profile A: reads A (5/5/5), rejects expect=4, passes expect=5.
+        rep1, reads1 = run_profile_case(frame_b, frame_a, frame_a, 4)
+        self.assertEqual(rep1.status, "level_mismatch")
+        self.assertFalse(rep1.ready_for_consumption)
+        self.assertEqual(reads1, ["A", "A", "A"])
+
+        rep2, reads2 = run_profile_case(frame_b, frame_a, frame_a, 5)
+        self.assertEqual(rep2.status, "precheck_passed")
+        self.assertTrue(rep2.ready_for_consumption)
+        self.assertEqual(reads2, ["A", "A", "A"])
+
+        # Post-profile still shows B (cannot bind to target) -> rejected (0 OCR reads on B).
+        rep3, reads3 = run_profile_case(frame_b, frame_a, frame_b, 4)
+        self.assertIn(rep3.status, ("unverified_identity", "unverified_levels"))
+        self.assertFalse(rep3.ready_for_consumption)
+        self.assertEqual(reads3, [])
 
     def test_f2_official_mcp_catalog_and_offline_preview_support_all_f2_options(self):
         import maafgo_mcp

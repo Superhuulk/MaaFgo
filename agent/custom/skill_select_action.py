@@ -187,12 +187,6 @@ def read_skill_slots_readonly(context, detail_img, *, sx=1.0, sy=1.0, stop_check
     return tuple(states), tuple(levels), tuple(raws)
 
 
-def read_skill_levels_readonly(context, detail_img, *, sx=1.0, sy=1.0):
-    """Read the 3 active-skill slot levels (1..10 or None) with zero side effects."""
-    _states, levels, raws = read_skill_slots_readonly(context, detail_img, sx=sx, sy=sy)
-    return levels, raws
-
-
 @dataclass(frozen=True)
 class SkillSelectConfig:
     servant_id: str
@@ -688,6 +682,44 @@ class SkillServantSelector:
             return False
         return True
 
+    def _detail_frame_matches_target_portrait(self, frame, templates, config, *, face_files=()):
+        """Confirm frame's detail_portrait_roi positively matches the target servant."""
+        if frame is None or not templates:
+            return False
+        scales = [self.card_scale]
+        if face_files and abs(self.card_scale - DETAIL_STANDING_FACE_SCALE) > 0.05:
+            scales.append(DETAIL_STANDING_FACE_SCALE)
+        t0 = time.perf_counter()
+        try:
+            for sc in scales:
+                if abs(sc - self.card_scale) <= 1e-6:
+                    t_tpls = templates
+                else:
+                    t_tpls, _ = load_scaled_portraits(
+                        face_files, self._face_dir, self._face_base_dir,
+                        self.sx * sc, self.sy * sc,
+                    )
+                if not t_tpls:
+                    continue
+                cluster_r = max(16, int(round(48 * sc)))
+                res = find_portrait_candidates(
+                    frame,
+                    t_tpls,
+                    roi=config.detail_portrait_roi,
+                    sx=self.sx,
+                    sy=self.sy,
+                    plain_threshold=config.plain_threshold,
+                    masked_threshold=config.masked_threshold,
+                    cluster_radius_px=cluster_r,
+                    min_score_margin=config.min_score_margin,
+                    mask_fn=portrait_mask,
+                )
+                if res.candidates and res.candidates[0].score >= config.masked_threshold and not res.ambiguous_similarity:
+                    return True
+            return False
+        finally:
+            self._recognition_ms += (time.perf_counter() - t0) * 1000.0
+
     def _verify_identity(
         self, servant, config, report,
         *, templates=(), same_name_peers=(), get_competitors=None, face_files=(), catalog=None,
@@ -708,10 +740,12 @@ class SkillServantSelector:
             return False
 
         name_source = None
+        verified_frame = None
         if self._reco(CARD_NAME_NODE, detail_img, {
             CARD_NAME_NODE: {"recognition": {"param": {"expected": patterns_card}}}
         }):
             name_source = "card_name"
+            verified_frame = detail_img
         else:
             # 卡面小字不可读时回退资料页大字姓名；姓名不符时保留资料页现场并停止。
             if not self._run_step(
@@ -745,19 +779,37 @@ class SkillServantSelector:
                     report.reason = "资料页已核对姓名，但未能确认关闭资料并返回主动技能详情页"
                 return False
             name_source = "profile_name"
+            # Do not reuse the pre-profile detail_img for F2 level reading; capture a fresh
+            # post-profile detail frame and positively bind it to the target servant.
+            post_profile_img = self._shot()
+            if self._stopping():
+                report.status, report.reason = "stopped", "任务已取消"
+                return False
+            if post_profile_img is not None and self._is_skill_detail(post_profile_img):
+                if same_name_peers:
+                    verified_frame = post_profile_img
+                elif self._reco(CARD_NAME_NODE, post_profile_img, {
+                    CARD_NAME_NODE: {"recognition": {"param": {"expected": patterns_card}}}
+                }) or self._detail_frame_matches_target_portrait(
+                    post_profile_img, templates, config, face_files=face_files
+                ):
+                    verified_frame = post_profile_img
 
         if same_name_peers:
-            if not self._verify_detail_same_name_portrait(
-                detail_img, templates, same_name_peers, get_competitors or (lambda: ()), config, report,
+            if verified_frame is None or not self._verify_detail_same_name_portrait(
+                verified_frame, templates, same_name_peers, get_competitors or (lambda: ()), config, report,
                 face_files=face_files, catalog=catalog,
             ):
+                if report.status != "unverified_identity":
+                    report.status = "unverified_identity"
+                    report.reason = "存在同名从者，资料页返回后未能重新绑定详情帧，已拒绝核实"
                 return False
-            self.verified_detail_image = detail_img
+            self.verified_detail_image = verified_frame
             report.identity_verified = True
             report.identity_source = f"{name_source}+detail_portrait"
             return True
 
-        self.verified_detail_image = detail_img
+        self.verified_detail_image = verified_frame
         report.identity_verified = True
         report.identity_source = name_source
         return True

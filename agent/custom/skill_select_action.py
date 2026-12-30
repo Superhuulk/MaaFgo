@@ -26,7 +26,6 @@ from servant_identity import (
     DEFAULT_SERVANT_LIST_ROI,
     ListScrollTracker,
     SERVANT_FACE_DIR,
-    collect_missing_unique_face_files,
     collect_unique_servant_face_files,
     detect_list_card_scale,
     find_confusable_servants,
@@ -577,58 +576,17 @@ class SkillServantSelector:
 
     def _verify_detail_portrait_against_peers(
         self, detail_img, templates, peers, config, report,
-        *, face_files=(), catalog=None, cached_competitor_bundle=None,
+        *, face_files=(), catalog=None, load_peers_at_scale=None,
     ):
         """Verify detail_img's detail_portrait_roi positively matches target and beats confusable peers.
 
         - When peers is empty (no known confusable competitor), requires strong target match.
-        - When peers is non-empty, requires complete, readable peer templates (zero missing
-          declared files and zero decode failures); missing/corrupted peer evidence fails closed.
+        - When peers is non-empty, loads peer templates strictly (missing/corrupt resource raises).
         - Evaluates target and peers symmetrically over the full detail_portrait_roi at every
           evaluated scale (list scale and, when distinct, the 0.60x standing-art scale).
         """
         if peers and catalog is None:
-            if report is not None:
-                report.status = "unverified_identity"
-                report.reason = "存在同名或易混淆从者，但缺少目录信息以构建对称竞争对照，已拒绝自动核实（请手选）"
-            return False
-
-        comp_files = []
-        cached_list_tpls = None
-        if peers:
-            if cached_competitor_bundle is not None:
-                bundle = cached_competitor_bundle()
-                if not bundle["complete"]:
-                    if report is not None:
-                        report.status = "unverified_identity"
-                        report.reason = "易混淆从者对照头像缺失或损坏，无法安全排除竞争对象，已拒绝自动核实（请手选）"
-                    return False
-                comp_files = bundle["files"]
-                cached_list_tpls = bundle["templates"]
-            else:
-                for peer in peers:
-                    if collect_missing_unique_face_files(
-                        peer, self._face_dir, self._face_base_dir, catalog=catalog
-                    ):
-                        if report is not None:
-                            report.status = "unverified_identity"
-                            report.reason = "同名/易混淆从者声明头像缺失，无法安全排除竞争对象，已拒绝自动核实（请手选）"
-                        return False
-                    peer_owned, _ = collect_unique_servant_face_files(
-                        peer, self._face_dir, self._face_base_dir, catalog=catalog
-                    )
-                    if not peer_owned:
-                        if report is not None:
-                            report.status = "unverified_identity"
-                            report.reason = "存在同名/易混淆从者但缺少可用对照头像，已拒绝自动核实（请手选）"
-                        return False
-                    comp_files.extend(peer_owned)
-                comp_files = list(dict.fromkeys(comp_files))
-            if not comp_files:
-                if report is not None:
-                    report.status = "unverified_identity"
-                    report.reason = "存在同名/易混淆从者但对照头像集合为空，已拒绝自动核实（请手选）"
-                return False
+            raise RuntimeError("存在同名或易混淆从者，但缺少从者目录无法构建竞争对照")
 
         scales_to_check = [self.card_scale]
         if face_files and abs(self.card_scale - DETAIL_STANDING_FACE_SCALE) > 0.05:
@@ -647,7 +605,7 @@ class SkillServantSelector:
                 else:
                     t_tpls, _ = load_scaled_portraits(
                         face_files, self._face_dir, self._face_base_dir,
-                        self.sx * sc, self.sy * sc,
+                        self.sx * sc, self.sy * sc, strict=True,
                     )
                 if not t_tpls:
                     continue
@@ -693,19 +651,26 @@ class SkillServantSelector:
                 return False
             reject_floor = best_target_score - config.min_score_margin
 
-            for sc in scales_to_check:
-                if cached_list_tpls is not None and abs(sc - self.card_scale) <= 1e-6:
-                    c_tpls, c_skipped = cached_list_tpls, 0
-                else:
-                    c_tpls, c_skipped = load_scaled_portraits(
-                        comp_files, self._face_dir, self._face_base_dir,
-                        self.sx * sc, self.sy * sc,
+            comp_files = None
+            if load_peers_at_scale is None:
+                comp_files = []
+                for peer in peers:
+                    peer_owned, _ = collect_unique_servant_face_files(
+                        peer, self._face_dir, self._face_base_dir, catalog=catalog, strict=True
                     )
-                if c_skipped > 0 or not c_tpls:
-                    if report is not None:
-                        report.status = "unverified_identity"
-                        report.reason = "同名/易混淆从者对照头像解码失败，无法安全排除竞争对象，已拒绝自动核实"
-                    return False
+                    if not peer_owned:
+                        raise FileNotFoundError(f"易混淆从者 {peer.get('id')} 缺少可用对照头像资源")
+                    comp_files.extend(peer_owned)
+                comp_files = list(dict.fromkeys(comp_files))
+
+            for sc in scales_to_check:
+                if load_peers_at_scale is not None:
+                    c_tpls = load_peers_at_scale(sc)
+                else:
+                    c_tpls, _ = load_scaled_portraits(
+                        comp_files, self._face_dir, self._face_base_dir,
+                        self.sx * sc, self.sy * sc, strict=True,
+                    )
                 for cname, ctpl in c_tpls:
                     ch, cw = ctpl.shape[:2]
                     if detail_region.shape[0] < ch or detail_region.shape[1] < cw:
@@ -733,7 +698,7 @@ class SkillServantSelector:
     def _verify_identity(
         self, servant, config, report,
         *, templates=(), same_name_peers=(), confusable_peers=(),
-        get_competitors=None, get_competitor_bundle=None, face_files=(), catalog=None,
+        load_confusable_at_scale=None, face_files=(), catalog=None,
     ):
         patterns_card = servant_name_patterns(servant, include_card_name=True)
         patterns_profile = servant_name_patterns(servant, include_card_name=False)
@@ -804,7 +769,7 @@ class SkillServantSelector:
                 }) or self._verify_detail_portrait_against_peers(
                     post_profile_img, templates, confusable_peers, config, None,
                     face_files=face_files, catalog=catalog,
-                    cached_competitor_bundle=get_competitor_bundle,
+                    load_peers_at_scale=load_confusable_at_scale,
                 ):
                     verified_frame = post_profile_img
 
@@ -998,7 +963,7 @@ class SkillServantSelector:
     def _select_and_verify(
         self, servant, unique_hit, is_current, config, report,
         *, templates=(), same_name_peers=(), confusable_peers=(),
-        get_competitors=None, get_competitor_bundle=None, face_files=(), catalog=None,
+        load_confusable_at_scale=None, face_files=(), catalog=None,
     ):
         if is_current:
             ok = self._run_step(
@@ -1012,7 +977,7 @@ class SkillServantSelector:
             if not self._verify_identity(
                 servant, config, report,
                 templates=templates, same_name_peers=same_name_peers, confusable_peers=confusable_peers,
-                get_competitors=get_competitors, get_competitor_bundle=get_competitor_bundle,
+                load_confusable_at_scale=load_confusable_at_scale,
                 face_files=face_files, catalog=catalog,
             ):
                 return False
@@ -1037,7 +1002,7 @@ class SkillServantSelector:
         if not self._verify_identity(
             servant, config, report,
             templates=templates, same_name_peers=same_name_peers, confusable_peers=confusable_peers,
-            get_competitors=get_competitors, get_competitor_bundle=get_competitor_bundle,
+            load_confusable_at_scale=load_confusable_at_scale,
             face_files=face_files, catalog=catalog,
         ):
             return False
@@ -1082,13 +1047,15 @@ class SkillServantSelector:
             report.servant_name = servant.get("name", "")
 
             # 0. Fail closed before any screenshot, hit-count reset, or network-retry wait
-            # if list layout or top-of-list guard is not calibrated.
+            # if list layout is uncalibrated or required lookalike index is missing/malformed.
             top_node = self._context.get_node_data(LIST_TOP_NODE) or {}
             calibrated, cal_reason = is_list_layout_calibrated(list_node, top_node)
             if not calibrated:
                 report.status = "ambiguous"
                 report.reason = cal_reason
                 return self._finish(report, started_at)
+            same_name_peers = find_same_name_servants(servant, catalog)
+            confusable_peers = find_confusable_servants(servant, catalog)
 
             # Clear stale retry counters from previous runs on the same AgentServer.
             for node_name in ("搓丸子网络-重试", NETWORK_EXHAUSTED_NODE):
@@ -1153,13 +1120,11 @@ class SkillServantSelector:
             self._init_dirs()
             t_load = time.perf_counter()
             face_files, _excluded_files = collect_unique_servant_face_files(
-                servant, self._face_dir, self._face_base_dir, catalog=catalog
+                servant, self._face_dir, self._face_base_dir, catalog=catalog, strict=True
             )
             templates, skipped = load_scaled_portraits(
-                face_files, self._face_dir, self._face_base_dir, tpl_sx, tpl_sy
+                face_files, self._face_dir, self._face_base_dir, tpl_sx, tpl_sy, strict=True
             )
-            same_name_peers = find_same_name_servants(servant, catalog)
-            confusable_peers = find_confusable_servants(servant, catalog)
             report.template_load_ms = round((time.perf_counter() - t_load) * 1000.0, 3)
             report.templates_loaded = len(templates)
             report.templates_skipped = skipped
@@ -1168,41 +1133,39 @@ class SkillServantSelector:
                 report.reason = f"未找到可读取的唯一归属头像模板: {servant['id']}({servant['name']})"
                 return self._finish(report, started_at)
 
-            competitor_cache = {"loaded": False, "templates": (), "files": [], "complete": True}
+            comp_files_cache = {"files": None}
+            comp_tpls_by_scale = {}
 
-            def get_competitor_bundle():
-                if not competitor_cache["loaded"]:
+            def load_confusable_at_scale(scale):
+                key = round(float(scale), 4)
+                if key not in comp_tpls_by_scale:
                     t_c = time.perf_counter()
-                    comp_files = []
-                    complete = True
-                    for peer in confusable_peers:
-                        if collect_missing_unique_face_files(
-                            peer, self._face_dir, self._face_base_dir, catalog=catalog
-                        ):
-                            complete = False
-                        peer_owned, _ = collect_unique_servant_face_files(
-                            peer, self._face_dir, self._face_base_dir, catalog=catalog
-                        )
-                        if not peer_owned:
-                            complete = False
-                        comp_files.extend(peer_owned)
-                    comp_files = list(dict.fromkeys(comp_files))
-                    comp_tpls, comp_skipped = load_scaled_portraits(
-                        comp_files, self._face_dir, self._face_base_dir, tpl_sx, tpl_sy
+                    if comp_files_cache["files"] is None:
+                        files = []
+                        for peer in confusable_peers:
+                            peer_owned, _ = collect_unique_servant_face_files(
+                                peer, self._face_dir, self._face_base_dir, catalog=catalog, strict=True
+                            )
+                            if not peer_owned:
+                                raise FileNotFoundError(f"易混淆从者 {peer.get('id')} 缺少可用对照头像资源")
+                            files.extend(peer_owned)
+                        comp_files_cache["files"] = list(dict.fromkeys(files))
+                    comp_tpls, _ = load_scaled_portraits(
+                        comp_files_cache["files"],
+                        self._face_dir,
+                        self._face_base_dir,
+                        self.sx * scale,
+                        self.sy * scale,
+                        strict=True,
                     )
-                    if comp_skipped > 0 or (confusable_peers and not comp_tpls):
-                        complete = False
                     report.template_load_ms = round(
                         report.template_load_ms + (time.perf_counter() - t_c) * 1000.0, 3
                     )
-                    competitor_cache["files"] = comp_files
-                    competitor_cache["templates"] = comp_tpls
-                    competitor_cache["complete"] = complete
-                    competitor_cache["loaded"] = True
-                return competitor_cache
+                    comp_tpls_by_scale[key] = comp_tpls
+                return comp_tpls_by_scale[key]
 
             def get_competitors():
-                return get_competitor_bundle()["templates"]
+                return load_confusable_at_scale(self.card_scale)
 
             # 5. Bounded single-direction scan with same-frame and cross-page ambiguity rejection.
             tracker = ListScrollTracker(roi=config.list_roi, allow_reverse=False)
@@ -1521,11 +1484,16 @@ class SkillServantSelector:
             self._select_and_verify(
                 servant, target, target_is_current, config, report,
                 templates=templates, same_name_peers=same_name_peers, confusable_peers=confusable_peers,
-                get_competitors=get_competitors, get_competitor_bundle=get_competitor_bundle,
+                load_confusable_at_scale=load_confusable_at_scale,
                 face_files=face_files, catalog=catalog,
             )
             return self._finish(report, started_at)
 
+        except (FileNotFoundError, ValueError, RuntimeError) as exc:
+            report.status = "error"
+            report.reason = f"必要资源或配置异常: {exc}"
+            mfaalog.error(f"[技能选人] {report.reason}")
+            return self._finish(report, started_at)
         except Exception as exc:
             report.status = "error"
             report.reason = f"未预期异常: {exc}"
@@ -1612,21 +1580,6 @@ def _parse_expected_slot(raw, slot_idx: int) -> int | str:
         if 1 <= val <= 10:
             return val
     raise ValueError(f"invalid_plan: 非法的技能{slot_idx}预期起始等级: {raw!r}")
-
-
-def _parse_target_slot(raw, slot_idx: int) -> int:
-    if isinstance(raw, bool) or raw is None:
-        raise ValueError(f"invalid_plan: 缺少或非法的技能{slot_idx}目标等级: {raw!r}")
-    if isinstance(raw, int):
-        val = raw
-    else:
-        text = str(raw).strip()
-        if not text.isdigit():
-            raise ValueError(f"invalid_plan: 非法的技能{slot_idx}目标等级: {raw!r}")
-        val = int(text)
-    if not 1 <= val <= 10:
-        raise ValueError(f"invalid_plan: 技能{slot_idx}目标等级须在 1..10 范围内: {val}")
-    return val
 
 
 def resolve_target_levels_from_context(context, attach) -> tuple[int, int, int]:

@@ -158,13 +158,34 @@ def load_servant_catalog(path=None):
 
 
 def load_servant_lookalikes(path=None):
-    """Load precomputed visual lookalike map (servant_id -> [peer_ids])."""
+    """Load and validate the precomputed visual lookalike map (servant_id -> [peer_ids]).
+
+    Raises FileNotFoundError or ValueError when the index is missing, unreadable, or malformed.
+    A valid index where a servant has no peers simply omits that servant ID.
+    """
     target = path or default_lookalikes_path()
     if not os.path.isfile(target):
-        return {}
-    with open(target, encoding="utf-8") as f:
-        data = json.load(f)
-    return data.get("lookalikes") or {}
+        raise FileNotFoundError(
+            f"缺少近似头像索引文件: {target}（请运行 tools/generate_servant_lookalikes.py 生成）"
+        )
+    try:
+        with open(target, encoding="utf-8") as f:
+            data = json.load(f)
+    except (OSError, json.JSONDecodeError) as exc:
+        raise ValueError(
+            f"近似头像索引文件无法解析: {target} ({exc})"
+        ) from exc
+    if not isinstance(data, dict) or data.get("schema") != 1 or not isinstance(data.get("lookalikes"), dict):
+        raise ValueError(
+            f"近似头像索引结构无效: {target}（请运行 tools/generate_servant_lookalikes.py --check 校验）"
+        )
+    lookalikes = data["lookalikes"]
+    for sid, peers in lookalikes.items():
+        if not isinstance(sid, str) or not sid.isdigit() or not isinstance(peers, list):
+            raise ValueError(f"近似头像索引条目格式非法: {target} (key={sid!r})")
+        if not all(isinstance(p, str) and p.isdigit() for p in peers):
+            raise ValueError(f"近似头像索引竞争列表格式非法: {target} (key={sid!r})")
+    return lookalikes
 
 
 def resolve_servant(servant_id, *, catalog=None, path=None):
@@ -309,39 +330,12 @@ def find_confusable_servants(servant, catalog, *, lookalikes=None):
     return peers
 
 
-def collect_unique_servant_face_files(servant, primary_dir, base_dir=None, *, catalog=None):
+def collect_unique_servant_face_files(servant, primary_dir, base_dir=None, *, catalog=None, strict=False):
     """Collect face files uniquely owned by servant, excluding templates owned by other standalone IDs.
 
+    When strict=True, raises FileNotFoundError if any uniquely owned declared image is missing on disk.
     Returns (owned_files, excluded_files).
     """
-    all_files = collect_servant_face_files(servant, primary_dir, base_dir)
-    if not catalog:
-        return all_files, []
-    sid = str(servant.get("id", "")).strip()
-    own_prefix = sid[:-2] if len(sid) > 2 else sid
-    other_prefixes = {
-        (oid[:-2] if len(oid) > 2 else oid)
-        for other in (catalog.get("servants") or [])
-        for oid in (str(other.get("id", "")).strip(),)
-        if oid and oid != sid
-    }
-    owned, excluded = [], []
-    for rel in all_files:
-        filename = os.path.basename(rel)
-        match = _FACE_FILENAME_RE.match(filename)
-        prefix = match.group(1) if match else ""
-        if prefix and prefix != own_prefix and prefix in other_prefixes:
-            excluded.append(rel)
-        else:
-            owned.append(rel)
-    return owned, excluded
-
-
-def collect_missing_unique_face_files(servant, primary_dir, base_dir=None, *, catalog=None):
-    """Return declared face files uniquely owned by servant that are missing on disk."""
-    declared = [f"{SERVANT_FACE_DIR}/{name}" for name in (servant.get("images") or [])]
-    if not declared:
-        return []
     sid = str(servant.get("id", "")).strip()
     own_prefix = sid[:-2] if len(sid) > 2 else sid
     other_prefixes = set()
@@ -352,21 +346,34 @@ def collect_missing_unique_face_files(servant, primary_dir, base_dir=None, *, ca
             for oid in (str(other.get("id", "")).strip(),)
             if oid and oid != sid
         }
-    missing = []
-    for rel in dict.fromkeys(declared):
-        filename = os.path.basename(rel)
-        match = _FACE_FILENAME_RE.match(filename)
+
+    def _owned_by_other(rel):
+        match = _FACE_FILENAME_RE.match(os.path.basename(rel))
         prefix = match.group(1) if match else ""
-        if prefix and prefix != own_prefix and prefix in other_prefixes:
-            continue
-        if resolve_face_path(rel, primary_dir, base_dir) is None:
-            missing.append(rel)
-    return missing
+        return bool(prefix and prefix != own_prefix and prefix in other_prefixes)
+
+    if strict:
+        for name in dict.fromkeys(servant.get("images") or ()):
+            rel = f"{SERVANT_FACE_DIR}/{name}"
+            if not _owned_by_other(rel) and resolve_face_path(rel, primary_dir, base_dir) is None:
+                raise FileNotFoundError(f"从者 {sid} 缺少声明头像资源: {rel}")
+
+    all_files = collect_servant_face_files(servant, primary_dir, base_dir)
+    if not catalog:
+        return all_files, []
+    owned, excluded = [], []
+    for rel in all_files:
+        if _owned_by_other(rel):
+            excluded.append(rel)
+        else:
+            owned.append(rel)
+    return owned, excluded
 
 
-def load_scaled_portraits(face_files, primary_dir, base_dir, sx=1.0, sy=1.0, *, deduplicate=True):
+def load_scaled_portraits(face_files, primary_dir, base_dir, sx=1.0, sy=1.0, *, deduplicate=True, strict=False):
     """Decode and resize only the target servant's face templates.
 
+    When strict=True, raises RuntimeError if any requested template is missing or fails to decode.
     When deduplicate=True (default), drops pixel-identical scaled templates while
     preserving the first canonical filename so redundant OpenCV passes are avoided.
     Returns (templates, skipped_count) where templates is [(rel_name, bgr_array), ...].
@@ -378,6 +385,8 @@ def load_scaled_portraits(face_files, primary_dir, base_dir, sx=1.0, sy=1.0, *, 
         path = resolve_face_path(name, primary_dir, base_dir)
         tpl = read_tpl(path) if path else None
         if tpl is None:
+            if strict:
+                raise RuntimeError(f"头像模板缺失或损坏无法解码: {name}")
             skipped += 1
             continue
         tw = max(1, int(tpl.shape[1] * sx))

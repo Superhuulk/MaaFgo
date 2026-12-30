@@ -1198,8 +1198,38 @@ class SkillSelectActionTests(unittest.TestCase):
                         {"servant_id": "604300", "expected_skill_1": 4, "expected_skill_2": 4, "expected_skill_3": 4}
                     )
                 self.assertFalse(rep.ready_for_consumption, f"{mode} must reject")
-                self.assertEqual(rep.status, "unverified_levels")
+                expected_status = "unverified_levels" if mode == "complete" else "error"
+                self.assertEqual(rep.status, expected_status)
                 self.assertEqual(reads, [], f"{mode} must not enter level OCR")
+
+    def test_lookalike_index_missing_or_malformed_fails_fast_before_screenshot(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            missing_path = str(Path(tmp) / "missing_lookalikes.json")
+            with self.assertRaises(FileNotFoundError):
+                si.load_servant_lookalikes(missing_path)
+
+            bad_json = Path(tmp) / "bad.json"
+            bad_json.write_text("{not-json", encoding="utf-8")
+            with self.assertRaises(ValueError):
+                si.load_servant_lookalikes(str(bad_json))
+
+            bad_schema = Path(tmp) / "bad_schema.json"
+            bad_schema.write_text('{"schema": 2, "lookalikes": {}}', encoding="utf-8")
+            with self.assertRaises(ValueError):
+                si.load_servant_lookalikes(str(bad_schema))
+
+            valid_empty = Path(tmp) / "valid.json"
+            valid_empty.write_text('{"schema": 1, "lookalikes": {}}', encoding="utf-8")
+            self.assertEqual(si.load_servant_lookalikes(str(valid_empty)), {})
+
+            # Missing index during run_selection must fail fast with 0 screenshots and 0 clicks.
+            page = _make_list_page([(100, 200, self.target_img)])
+            selector, state, _ = self._make_selector([page] * 3)
+            with patch.object(si, "default_lookalikes_path", return_value=missing_path):
+                rep = selector.run_selection({"servant_id": "2300100"})
+            self.assertEqual(rep.status, "error")
+            self.assertEqual(rep.screenshots, 0)
+            self.assertEqual(state["clicks"], [])
 
     def test_f2_official_mcp_catalog_and_offline_preview_support_all_f2_options(self):
         import maafgo_mcp

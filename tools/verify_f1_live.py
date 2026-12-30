@@ -260,17 +260,79 @@ def _run_live_selection(tasker: Tasker, resource: Resource, attach: dict):
     }
 
 
+def _build_f2_official_override(servant_id: str, expected_raw: str, target_raw: str, max_pages: int, allow_all_ten: bool):
+    """Build production pipeline_override strictly from official option definitions."""
+    from copy import deepcopy
+    exp_parts = [p.strip().lower() for p in expected_raw.split(",")]
+    tgt_parts = [p.strip() for p in target_raw.split(",")]
+    if len(exp_parts) != 3 or len(tgt_parts) != 3:
+        raise ValueError("--expected-levels 与 --target-levels 均须为逗号分隔的 3 项，如 8,2,2 与 9,3,2")
+    spec_opts = json.loads((ROOT / "assets/options/从者技能强化-指定目标.json").read_text(encoding="utf-8"))["option"]
+    goal_opts = json.loads((ROOT / "assets/options/从者技能强化.json").read_text(encoding="utf-8"))["option"]
+    mode_case = next(c for c in spec_opts["从者技能强化-目标模式"]["cases"] if c["name"] == "by_id_verify")
+    override = deepcopy(mode_case["pipeline_override"])
+    attach = {
+        "servant_id": int(servant_id) if str(servant_id).isdigit() else servant_id,
+        "allow_all_ten": bool(allow_all_ten),
+        "apply_filter": False,
+        "reset_to_top": True,
+        "verify_cross_page_duplicates": True,
+        "max_pages": max_pages,
+    }
+    for idx, (e, t) in enumerate(zip(exp_parts, tgt_parts), 1):
+        e_case = next(c for c in spec_opts[f"从者技能强化-预期技能{idx}起点"]["cases"] if c["name"] == e)
+        attach.update(e_case["pipeline_override"]["技能强化核验-入口"]["attach"])
+        t_case = next(c for c in goal_opts[f"技能{idx}等级"]["cases"] if c["name"] == t)
+        override.update(deepcopy(t_case["pipeline_override"]))
+    override["技能强化核验-入口"] = {"attach": attach}
+    return override
+
+
+def _run_live_f2_precheck(tasker: Tasker, resource: Resource, override: dict):
+    holder = {}
+
+    class LiveF2Action(maa.custom_action.CustomAction):
+        def run(self, context, argv):
+            node = context.get_node_data(argv.node_name) or {}
+            attach = node.get("attach") or {}
+            prechecker = sa.SkillUpgradePrechecker(context.clone())
+            report = prechecker.run_precheck(attach)
+            holder["report"] = report
+            return maa.custom_action.CustomAction.RunResult(success=report.succeeded)
+
+    live_action = LiveF2Action()
+    if not resource.register_custom_action("verify_skill_upgrade_precheck", live_action):
+        raise RuntimeError("注册 F2 消费前核验回调失败")
+    job = tasker.post_task("自动强化从者技能", override).wait()
+    _ = live_action
+    report = holder.get("report")
+    if report is None:
+        raise RuntimeError("F2 核验回调未产生业务报告，拒绝判定成功")
+    business_succeeded = bool(report.succeeded and report.identity_verified and report.levels_verified)
+    return {
+        "mode": "f2_precheck",
+        "framework_job_succeeded": bool(job.succeeded),
+        "business_succeeded": business_succeeded,
+        "selector_screenshots": report.screenshots,
+        "report": asdict(report),
+    }
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--dry-check", action="store_true")
     parser.add_argument("--list-devices", action="store_true")
     parser.add_argument("--probe-only", action="store_true")
     parser.add_argument("--run", action="store_true")
+    parser.add_argument("--f2-precheck", action="store_true")
     parser.add_argument(
-        "--confirm-live", action="store_true", help="required for --probe-only and --run live ADB access"
+        "--confirm-live", action="store_true", help="required for --probe-only, --run, and --f2-precheck live ADB access"
     )
     parser.add_argument("--address", default=None)
     parser.add_argument("--servant-id", default=None)
+    parser.add_argument("--expected-levels", default=None, help="comma-separated 3 start levels for --f2-precheck, e.g. 8,2,2 or 1,locked,locked")
+    parser.add_argument("--target-levels", default=None, help="comma-separated 3 target levels for --f2-precheck, e.g. 9,3,2")
+    parser.add_argument("--allow-all-ten", action="store_true")
     parser.add_argument("--max-pages", type=int, default=12)
     parser.add_argument("--save-frame", default=None)
     args = parser.parse_args()
@@ -284,16 +346,18 @@ def main():
         devs = Toolkit.find_adb_devices()
         print(json.dumps([{"name": d.name, "address": d.address, "adb_path": str(d.adb_path)} for d in devs], ensure_ascii=False))
         return
-    if not (args.probe_only or args.run):
-        parser.error("请指定 --dry-check / --list-devices / --probe-only / --run 之一")
+    if not (args.probe_only or args.run or args.f2_precheck):
+        parser.error("请指定 --dry-check / --list-devices / --probe-only / --run / --f2-precheck 之一")
     if not args.confirm_live:
         parser.error("实机访问必须显式传入 --confirm-live")
-    if args.run:
+    if args.run or args.f2_precheck:
         if not args.servant_id:
-            parser.error("--run 需要 --servant-id")
+            parser.error("--run / --f2-precheck 需要 --servant-id")
+        if args.f2_precheck and (not args.expected_levels or not args.target_levels):
+            parser.error("--f2-precheck 需要 --expected-levels 与 --target-levels")
         if not _is_layout_calibrated():
             print(json.dumps({
-                "mode": "run",
+                "mode": "f2_precheck" if args.f2_precheck else "run",
                 "framework_job_succeeded": False,
                 "business_succeeded": False,
                 "reason": "国服技能选人列表与顶部特征尚未标定（layout_calibrated=false），禁止直接运行实机选人；请先使用 --probe-only 采集并标定。",
@@ -309,6 +373,11 @@ def main():
     try:
         if args.probe_only:
             out = _probe_screen(tasker, resource, controller, args.servant_id, args.save_frame)
+        elif args.f2_precheck:
+            override = _build_f2_official_override(
+                args.servant_id, args.expected_levels, args.target_levels, args.max_pages, args.allow_all_ten
+            )
+            out = _run_live_f2_precheck(tasker, resource, override)
         else:
             attach = {
                 "servant_id": args.servant_id,

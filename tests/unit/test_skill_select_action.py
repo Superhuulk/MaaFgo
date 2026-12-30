@@ -1130,6 +1130,77 @@ class SkillSelectActionTests(unittest.TestCase):
         self.assertFalse(rep3.ready_for_consumption)
         self.assertEqual(reads3, [])
 
+    def test_f2_post_profile_lookalike_and_missing_or_corrupted_peer_evidence_rejected(self):
+        import shutil
+        base_dir = Path(si.resolve_resource_subdir("base", "servant_face"))
+        cn_dir = Path(si.resolve_resource_subdir("cn", "servant_face"))
+        catalog = si.load_servant_catalog()
+        ort = si.resolve_servant("604300", catalog=catalog)
+        thr = si.resolve_servant("604500", catalog=catalog)
+        peers = si.find_confusable_servants(ort, catalog)
+        needed_servants = [ort, *peers]
+        ort_img = si.read_tpl(si.resolve_face_path("f_6043300.png", str(cn_dir), str(base_dir)))
+        thr_img = si.read_tpl(si.resolve_face_path("f_6045300.png", str(cn_dir), str(base_dir)))
+        page = _make_list_page([(100, 200, ort_img)])
+        wrong_detail = _make_list_page([(100, 200, thr_img)])
+
+        t_nodes = {}
+        for idx, k in enumerate((6, 9, 1), 1):
+            t_nodes[f"自动强化-等级识别{idx}-1"] = {"recognition": {"param": {"expected": [str(v) for v in range(k, 11)]}}}
+            t_nodes[f"自动强化-等级识别{idx}-2"] = {
+                "recognition": {"param": {"expected": [f"Lv. {k}/10", *[f"{v}/10" for v in range(k, 11)]]}}
+            }
+
+        for mode in ("complete", "missing_one", "corrupt_one", "missing_peer"):
+            with self.subTest(mode=mode), tempfile.TemporaryDirectory() as tmp:
+                tmp_dir = Path(tmp)
+                for s in needed_servants:
+                    if mode == "missing_peer" and str(s["id"]) == str(thr["id"]):
+                        continue
+                    for rel in si.collect_servant_face_files(s, str(cn_dir), str(base_dir)):
+                        src = si.resolve_face_path(rel, str(cn_dir), str(base_dir))
+                        if src:
+                            dst = tmp_dir / Path(rel).name
+                            if not dst.exists():
+                                shutil.copy2(src, dst)
+                key_file = tmp_dir / "f_6045300.png"
+                if mode == "missing_one" and key_file.exists():
+                    key_file.unlink()
+                elif mode == "corrupt_one":
+                    key_file.write_bytes(b"not-a-valid-png")
+
+                frames = [page] * 8 + [wrong_detail]
+                _, _, ctx = self._make_selector(frames, detail_frames={6, 8})
+                orig_get = ctx.get_node_data
+                orig_reco = ctx.run_recognition
+                ctx.get_node_data = lambda n: t_nodes.get(n) or orig_get(n)
+                reads = []
+
+                def reco(node, image, pipeline_override=None):
+                    if node == ssa.CARD_NAME_NODE:
+                        return NS(hit=False)
+                    if node == ssa.PROFILE_NAME_NODE:
+                        return NS(hit=True)
+                    return orig_reco(node, image, pipeline_override=pipeline_override)
+
+                def direct(method, param, image):
+                    reads.append(1)
+                    row = NS(text="等级4/10", score=0.99)
+                    return NS(hit=True, all_results=[row], filtered_results=[row])
+
+                ctx.run_recognition = reco
+                ctx.run_recognition_direct = direct
+                pre = ssa.SkillUpgradePrechecker(
+                    ctx, catalog=catalog, face_dir=str(tmp_dir), face_base_dir=str(tmp_dir)
+                )
+                with patch("skill_select_action.time.sleep"):
+                    rep = pre.run_precheck(
+                        {"servant_id": "604300", "expected_skill_1": 4, "expected_skill_2": 4, "expected_skill_3": 4}
+                    )
+                self.assertFalse(rep.ready_for_consumption, f"{mode} must reject")
+                self.assertEqual(rep.status, "unverified_levels")
+                self.assertEqual(reads, [], f"{mode} must not enter level OCR")
+
     def test_f2_official_mcp_catalog_and_offline_preview_support_all_f2_options(self):
         import maafgo_mcp
 

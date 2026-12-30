@@ -337,6 +337,33 @@ def collect_unique_servant_face_files(servant, primary_dir, base_dir=None, *, ca
     return owned, excluded
 
 
+def collect_missing_unique_face_files(servant, primary_dir, base_dir=None, *, catalog=None):
+    """Return declared face files uniquely owned by servant that are missing on disk."""
+    declared = [f"{SERVANT_FACE_DIR}/{name}" for name in (servant.get("images") or [])]
+    if not declared:
+        return []
+    sid = str(servant.get("id", "")).strip()
+    own_prefix = sid[:-2] if len(sid) > 2 else sid
+    other_prefixes = set()
+    if catalog:
+        other_prefixes = {
+            (oid[:-2] if len(oid) > 2 else oid)
+            for other in (catalog.get("servants") or [])
+            for oid in (str(other.get("id", "")).strip(),)
+            if oid and oid != sid
+        }
+    missing = []
+    for rel in dict.fromkeys(declared):
+        filename = os.path.basename(rel)
+        match = _FACE_FILENAME_RE.match(filename)
+        prefix = match.group(1) if match else ""
+        if prefix and prefix != own_prefix and prefix in other_prefixes:
+            continue
+        if resolve_face_path(rel, primary_dir, base_dir) is None:
+            missing.append(rel)
+    return missing
+
+
 def load_scaled_portraits(face_files, primary_dir, base_dir, sx=1.0, sy=1.0, *, deduplicate=True):
     """Decode and resize only the target servant's face templates.
 

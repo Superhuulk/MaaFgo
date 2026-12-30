@@ -640,15 +640,7 @@ class SkillServantSelector:
             if not peers:
                 return True
 
-            # 2. Evaluate peers symmetrically over the full detail_portrait_roi with early-exit on contradiction.
-            x, y, rw, rh = config.detail_portrait_roi
-            x0 = max(0, int(round(x * self.sx)))
-            y0 = max(0, int(round(y * self.sy)))
-            x1 = min(detail_img.shape[1], x0 + int(round(rw * self.sx)))
-            y1 = min(detail_img.shape[0], y0 + int(round(rh * self.sy)))
-            detail_region = detail_img[y0:y1, x0:x1]
-            if detail_region.size == 0:
-                return False
+            # 2. Evaluate peers symmetrically over the full detail_portrait_roi using the same matcher.
             reject_floor = best_target_score - config.min_score_margin
 
             comp_files = None
@@ -671,26 +663,32 @@ class SkillServantSelector:
                         comp_files, self._face_dir, self._face_base_dir,
                         self.sx * sc, self.sy * sc, strict=True,
                     )
-                for cname, ctpl in c_tpls:
-                    ch, cw = ctpl.shape[:2]
-                    if detail_region.shape[0] < ch or detail_region.shape[1] < cw:
-                        continue
-                    best_c = -1.0
-                    if ch == cw:
-                        scores_m = cv2.matchTemplate(detail_region, ctpl, cv2.TM_CCOEFF_NORMED, mask=portrait_mask(cw, ch))
-                        scores_m[~np.isfinite(scores_m)] = -1.0
-                        best_c = max(best_c, float(cv2.minMaxLoc(scores_m)[1]))
-                    if best_c < reject_floor:
-                        scores_p = cv2.matchTemplate(detail_region, ctpl, cv2.TM_CCOEFF_NORMED)
-                        best_c = max(best_c, float(cv2.minMaxLoc(scores_p)[1]))
-                    if best_c >= reject_floor:
-                        if report is not None:
-                            report.status = "unverified_identity"
-                            report.reason = (
-                                f"详情页目标 ({best_target_score:.3f}, {best_target_tpl}) 与同名/易混淆从者 "
-                                f"({best_c:.3f}, {cname}) 区分度不足 {config.min_score_margin:.2f}，已拒绝核实"
-                            )
-                        return False
+                if not c_tpls:
+                    continue
+                cluster_r = max(16, int(round(48 * sc)))
+                c_res = find_portrait_candidates(
+                    detail_img,
+                    c_tpls,
+                    roi=config.detail_portrait_roi,
+                    sx=self.sx,
+                    sy=self.sy,
+                    plain_threshold=reject_floor,
+                    masked_threshold=reject_floor,
+                    cluster_radius_px=cluster_r,
+                    min_score_margin=0.0,
+                    runner_up_floor=reject_floor,
+                    mask_fn=portrait_mask,
+                )
+                if c_res.candidates:
+                    best_c = c_res.candidates[0].score
+                    cname = c_res.candidates[0].template
+                    if report is not None:
+                        report.status = "unverified_identity"
+                        report.reason = (
+                            f"详情页目标 ({best_target_score:.3f}, {best_target_tpl}) 与同名/易混淆从者 "
+                            f"({best_c:.3f}, {cname}) 区分度不足 {config.min_score_margin:.2f}，已拒绝核实"
+                        )
+                    return False
             return True
         finally:
             self._recognition_ms += (time.perf_counter() - t0) * 1000.0

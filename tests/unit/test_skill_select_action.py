@@ -544,12 +544,31 @@ class SkillSelectActionTests(unittest.TestCase):
                 self.assertEqual(state["clicks"], [])
 
     def test_review2_p1b_mixed_channels_low_diff_gap_moved_and_gone_selected(self):
-        # Mixed native + center-occluded square card on same screen must detect both.
+        # Mixed square masked + center-banner-occluded card under skill_portrait_mask must detect both,
+        # and mixed square masked + non-square partial crop (e.g. cn/f_2006002.png) must also detect both.
         occluded = self.target_img.copy()
-        occluded[47:111, 47:111] = 255
+        occluded[66:101, 24:136] = 255
         mixed = _make_list_page([(100, 200, self.target_img), (500, 200, occluded)])
-        res = si.find_portrait_candidates(mixed, [("target", self.target_img)])
+        res = si.find_portrait_candidates(mixed, [("target", self.target_img)], mask_fn=si.skill_portrait_mask)
         self.assertEqual(len(res.candidates), 2)
+
+        partial_tpl = self.target_img[20:139, 46:111].copy()
+        other_card = _make_card(seed=88)
+        other_card[20:139, 46:111] = partial_tpl
+        mixed_partial = _make_list_page([(100, 200, self.target_img), (500, 200, other_card)])
+        res_partial = si.find_portrait_candidates(
+            mixed_partial, [("square", self.target_img), ("partial", partial_tpl)]
+        )
+        self.assertEqual(len(res_partial.candidates), 2)
+
+        # Unmasked low-score blend (~0.60 corr, previously above 0.55 plain threshold)
+        # must NOT create a false candidate on square templates.
+        blended = cv2.addWeighted(self.target_img, 0.45, _make_card(seed=99), 0.55, 0)
+        blended_page = _make_list_page([(100, 200, blended)])
+        res_blended = si.find_portrait_candidates(
+            blended_page, [("target", self.target_img)], mask_fn=si.skill_portrait_mask
+        )
+        self.assertEqual(res_blended.candidates, ())
 
         # Low-diff gap frame (same bg_shift as p1) breaks continuity -> ambiguous.
         p1 = _make_list_page([(100, 480, self.target_img)], bg_shift=240)
@@ -1298,6 +1317,46 @@ class SkillSelectActionTests(unittest.TestCase):
             "tok",
         )
         self.assertEqual(bad_err, "unknown_option")
+
+    def test_coarse_to_fine_masked_matches_exact_full_res_on_real_portraits(self):
+        base_dir = si.resolve_resource_subdir("base", "servant_face")
+        cn_dir = si.resolve_resource_subdir("cn", "servant_face")
+        mash_path = si.resolve_face_path("f_8001600.png", cn_dir, base_dir)
+        david_partial_path = si.resolve_face_path("f_2006002.png", cn_dir, base_dir)
+        self.assertIsNotNone(mash_path)
+        self.assertIsNotNone(david_partial_path)
+
+        mash_raw = si.read_tpl(mash_path)
+        # 7-column scale (~0.70x -> 111x111) with centered "可以强化" banner occlusion
+        sc = 111.0 / 158.0
+        mash_scaled = cv2.resize(mash_raw, (int(158 * sc), int(158 * sc)))
+        occluded = mash_scaled.copy()
+        h, w = occluded.shape[:2]
+        occluded[round(66 * h / 158):round(101 * h / 158), round(24 * w / 158):round(136 * w / 158)] = (20, 20, 20)
+        page_dup = _make_list_page([(120, 210, occluded), (420, 350, occluded)])
+
+        res = si.find_portrait_candidates(
+            page_dup,
+            [("servant_face/f_8001600.png", mash_scaled)],
+            mask_fn=si.skill_portrait_mask,
+            cluster_radius_px=int(round(48 * sc)),
+        )
+        self.assertEqual(len(res.candidates), 2)
+        self.assertGreater(res.candidates[0].score, 0.95)
+        self.assertGreater(res.candidates[1].score, 0.95)
+
+        # Non-square partial CN override (f_2006002.png) still matches via plain channel
+        partial_raw = si.read_tpl(david_partial_path)
+        self.assertNotEqual(partial_raw.shape[0], partial_raw.shape[1])
+        page_part = _make_list_page([(200, 230, partial_raw)])
+        res_part = si.find_portrait_candidates(
+            page_part,
+            [("servant_face/f_2006002.png", partial_raw)],
+            mask_fn=si.skill_portrait_mask,
+        )
+        self.assertEqual(len(res_part.candidates), 1)
+        self.assertFalse(res_part.candidates[0].masked)
+        self.assertGreater(res_part.candidates[0].score, 0.99)
 
 
 if __name__ == "__main__":

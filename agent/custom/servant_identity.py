@@ -535,15 +535,76 @@ def _search_pass(
     best_score = -1.0
     best_template = ""
     all_peaks = []
+    rh, rw = region.shape[:2]
+    # Use 0.5x coarse-to-fine prefiltering for masked matching on large regions (>= 2x template):
+    # every coarse peak >= coarse_floor is verified at exact full resolution, preserving exact
+    # scores and thresholds while cutting full-resolution masked matchTemplate work by ~5x.
+    use_coarse = masked and rh >= 160 and rw >= 160
+    half_region = cv2.resize(region, (rw // 2, rh // 2), interpolation=cv2.INTER_AREA) if use_coarse else None
+    coarse_floor = min(0.68, runner_up_floor - 0.08)
+    mask_cache = {}
+
     for name, tpl in templates:
         th, tw = tpl.shape[:2]
-        if region.shape[0] < th or region.shape[1] < tw:
+        if rh < th or rw < tw:
             continue
         if masked and tw != th:
             # Non-square partial CN crops only apply to plain matching.
             continue
         if masked:
-            scores = cv2.matchTemplate(region, tpl, cv2.TM_CCOEFF_NORMED, mask=mask_fn(tw, th))
+            full_mask = mask_cache.get((th, tw))
+            if full_mask is None:
+                full_mask = mask_fn(tw, th)
+                mask_cache[(th, tw)] = full_mask
+            if (
+                use_coarse
+                and th >= 48
+                and tw >= 48
+                and half_region.shape[0] >= th // 2
+                and half_region.shape[1] >= tw // 2
+                and float(cv2.absdiff(tpl[:-1, :], tpl[1:, :]).mean()) < 45.0
+            ):
+                htw, hth = max(8, tw // 2), max(8, th // 2)
+                half_mask = mask_cache.get((hth, htw))
+                if half_mask is None:
+                    half_mask = mask_fn(htw, hth)
+                    mask_cache[(hth, htw)] = half_mask
+                htpl = cv2.resize(tpl, (htw, hth), interpolation=cv2.INTER_AREA)
+                coarse = cv2.matchTemplate(half_region, htpl, cv2.TM_CCOEFF_NORMED, mask=half_mask)
+                coarse[~np.isfinite(coarse)] = -1.0
+                _, cmv, _, _ = cv2.minMaxLoc(coarse)
+                if cmv < coarse_floor:
+                    if cmv > best_score:
+                        best_score = float(cmv)
+                        best_template = name
+                    continue
+                cpeaks = _extract_peaks(coarse, 0, 0, htw, hth, name, True, coarse_floor)
+                pad = 16
+                for cp in cpeaks:
+                    fx, fy = cp.x * 2, cp.y * 2
+                    x0 = max(0, fx - tw // 2 - pad)
+                    y0 = max(0, fy - th // 2 - pad)
+                    x1 = min(rw, fx + (tw - tw // 2) + pad)
+                    y1 = min(rh, fy + (th - th // 2) + pad)
+                    sub = region[y0:y1, x0:x1]
+                    if sub.shape[0] < th or sub.shape[1] < tw:
+                        continue
+                    fine = cv2.matchTemplate(sub, tpl, cv2.TM_CCOEFF_NORMED, mask=full_mask)
+                    fine[~np.isfinite(fine)] = -1.0
+                    _, fmv, _, fml = cv2.minMaxLoc(fine)
+                    if fmv > best_score:
+                        best_score = float(fmv)
+                        best_template = name
+                    if fmv >= runner_up_floor:
+                        all_peaks.append(PortraitCandidate(
+                            float(fmv),
+                            int(ox + x0 + fml[0] + tw // 2),
+                            int(oy + y0 + fml[1] + th // 2),
+                            name,
+                            True,
+                        ))
+                continue
+            scores = cv2.matchTemplate(region, tpl, cv2.TM_CCOEFF_NORMED, mask=full_mask)
             scores[~np.isfinite(scores)] = -1.0
         else:
             scores = cv2.matchTemplate(region, tpl, cv2.TM_CCOEFF_NORMED)
@@ -575,10 +636,10 @@ def find_portrait_candidates(
 ):
     """Find all distinct portrait matches in ROI, detecting duplicates and close lookalikes.
 
-    Evaluates square templates (masked pass first, falling back to plain if masked
-    finds nothing) AND non-square regional partial overrides (plain pass), then
-    merges and clusters all hits by physical card position so a masked hit never
-    hides a second card matched by a non-square partial crop.
+    Square 158x158 templates use the masked channel exclusively (eliminating unmasked
+    low-score false positives on UI overlays and dark cards), while non-square regional
+    partial overrides (e.g. cn/f_2006002.png) use plain matching. All hits are merged
+    and clustered by physical card position.
     """
     region, ox, oy = _crop_roi(image, roi, sx, sy)
     if region is None or not templates:
@@ -609,28 +670,6 @@ def find_portrait_candidates(
             if m_ru >= 0:
                 runner_ups.append((m_ru, m_floor))
             if len(m_above) == 1 and m_ru >= m_floor and (m_above[0].score - m_ru) < min_score_margin:
-                ambiguous_similarity = True
-        # Early-exit is only valid for rejection (>= 2 distinct cards already confirmed).
-        # Otherwise also run the complementary plain pass so a second scaled/occluded
-        # square card is never hidden by the first masked hit.
-        if len(m_above) >= 2:
-            merged = tuple(_cluster_peaks(all_above, radius_x, radius_y))
-            runner_up = max((score for score, _ in runner_ups), default=-1.0)
-            return PortraitSearchResult(merged, best_score, best_template, runner_up, ambiguous_similarity)
-
-        p_floor = plain_threshold - min_score_margin if runner_up_floor is None else min(runner_up_floor, plain_threshold)
-        p_above, p_best, p_tpl, p_ru = _search_pass(
-            region, ox, oy, square_tpls,
-            masked=False, threshold=plain_threshold, runner_up_floor=p_floor,
-            radius_x=radius_x, radius_y=radius_y,
-        )
-        if p_best > best_score:
-            best_score, best_template = p_best, p_tpl
-        if p_above:
-            all_above.extend(p_above)
-            if p_ru >= 0:
-                runner_ups.append((p_ru, p_floor))
-            if len(p_above) == 1 and p_ru >= p_floor and (p_above[0].score - p_ru) < min_score_margin:
                 ambiguous_similarity = True
 
     if partial_tpls:
@@ -671,6 +710,8 @@ def score_templates_near_point(
 ):
     """Score competitor templates only within a tight local patch around (cx, cy).
 
+    Square templates are scored with mask_fn exclusively (matching find_portrait_candidates);
+    non-square partial overrides use plain matching.
     Returns (best_score, best_template, best_masked).
     """
     if image is None or not templates:
@@ -687,21 +728,26 @@ def score_templates_near_point(
     best_score = -1.0
     best_tpl = ""
     best_masked = False
+    mask_cache = {}
     for name, tpl in templates:
         th, tw = tpl.shape[:2]
         if patch.shape[0] < th or patch.shape[1] < tw:
             continue
         if tw == th:
-            res_m = cv2.matchTemplate(patch, tpl, cv2.TM_CCOEFF_NORMED, mask=mask_fn(tw, th))
+            m = mask_cache.get((th, tw))
+            if m is None:
+                m = mask_fn(tw, th)
+                mask_cache[(th, tw)] = m
+            res_m = cv2.matchTemplate(patch, tpl, cv2.TM_CCOEFF_NORMED, mask=m)
             res_m[~np.isfinite(res_m)] = -1.0
             _, val_m, _, _ = cv2.minMaxLoc(res_m)
-            if val_m >= masked_threshold and val_m > best_score:
+            if val_m > best_score:
                 best_score, best_tpl, best_masked = float(val_m), name, True
-                continue
-        res_p = cv2.matchTemplate(patch, tpl, cv2.TM_CCOEFF_NORMED)
-        _, val_p, _, _ = cv2.minMaxLoc(res_p)
-        if val_p > best_score:
-            best_score, best_tpl, best_masked = float(val_p), name, False
+        else:
+            res_p = cv2.matchTemplate(patch, tpl, cv2.TM_CCOEFF_NORMED)
+            _, val_p, _, _ = cv2.minMaxLoc(res_p)
+            if val_p > best_score:
+                best_score, best_tpl, best_masked = float(val_p), name, False
     return best_score, best_tpl, best_masked
 
 

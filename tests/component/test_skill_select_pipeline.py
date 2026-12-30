@@ -445,6 +445,34 @@ class SkillSelectPipelineTests(unittest.TestCase):
         finally:
             tasker.post_stop().wait()
 
+    def test_f2_precheck_entry_is_structurally_unreachable_from_consumption_nodes(self):
+        pipeline_dir = ROOT / "assets/resource/base/pipeline"
+        nodes = {}
+        for path in pipeline_dir.glob("*.json"):
+            nodes.update(json.loads(path.read_text(encoding="utf-8")))
+        self.assertIn("技能强化核验-入口", nodes)
+        self.assertIn("技能强化核验-通过", nodes)
+
+        visited = set()
+        stack = ["技能强化核验-入口"]
+        while stack:
+            name = stack.pop()
+            if name in visited or name not in nodes:
+                continue
+            visited.add(name)
+            node = nodes[name]
+            for key in ("next", "on_error"):
+                for target in node.get(key) or []:
+                    clean = target.split("]", 1)[1] if target.startswith("[") and "]" in target else target
+                    stack.append(clean)
+
+        forbidden_prefixes = ("自动强化-", "强化从者-执行强化", "强化从者-点击强化")
+        for node_name in visited:
+            self.assertFalse(
+                any(node_name.startswith(p) for p in forbidden_prefixes),
+                f"F2 precheck entry must not reach consumption node {node_name}",
+            )
+
 
 if __name__ == "__main__":
     unittest.main()

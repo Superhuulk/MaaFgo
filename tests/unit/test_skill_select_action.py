@@ -809,6 +809,11 @@ class SkillSelectActionTests(unittest.TestCase):
         self.assertIsNone(ssa.parse_skill_level_text("等级 11/10"))
         self.assertIsNone(ssa.parse_skill_level_text("可以强化"))
         self.assertIsNone(ssa.parse_skill_level_text("等级 4/10 等级 7/10"))
+        self.assertIsNone(ssa.parse_skill_level_text("等级4/10等级7/10"))
+        self.assertIsNone(ssa.parse_skill_level_text("等级7/10等级4/10"))
+        self.assertIsNone(ssa.parse_skill_level_text("等级4/10 残片"))
+        self.assertEqual(ssa.parse_skill_level_text("等 级 4 / 10"), 4)
+        self.assertEqual(ssa.parse_skill_level_text("等级 1 0/10"), 10)
 
     def test_f2_read_skill_levels_readonly_confidence_and_uniqueness_contract(self):
         def make_ocr(*labels, hit=True, score=0.98):
@@ -885,6 +890,163 @@ class SkillSelectActionTests(unittest.TestCase):
             report2 = selector2.run_selection({"servant_id": "2300100"})
         self.assertEqual(report2.status, "error")
         self.assertEqual(state2["clicks"], [])
+
+    def test_f2_precheck_plan_validation_and_official_target_resolution(self):
+        fake_ctx = NS(
+            get_node_data=lambda n: {
+                "自动强化-等级识别1-1": {"recognition": {"param": {"expected": ["6", "7", "8", "9", "10"]}}},
+                "自动强化-等级识别2-1": {"recognition": {"param": {"expected": ["9", "10"]}}},
+                "自动强化-等级识别3-1": {"recognition": {"param": {"expected": ["1", "2", "3", "4", "5", "6", "7", "8", "9", "10"]}}},
+            }.get(n, {})
+        )
+        plan = ssa.parse_precheck_plan(
+            {"servant_id": "800100", "expected_skill_1": 4, "expected_skill_2": 4, "expected_skill_3": "locked"},
+            context=fake_ctx,
+        )
+        self.assertEqual(plan.expected_levels, (4, 4, "locked"))
+        self.assertEqual(plan.target_levels, (6, 9, 1))
+        self.assertEqual(plan.planned_upgrades, ((1, 4, 6), (2, 4, 9)))
+
+        # Unset expected level -> invalid_plan
+        with self.assertRaisesRegex(ValueError, "invalid_plan"):
+            ssa.parse_precheck_plan(
+                {"servant_id": "800100", "expected_skill_1": "unset", "expected_skill_2": 4, "expected_skill_3": 4},
+                context=fake_ctx,
+            )
+        # Locked slot with target > 1 -> plan_mismatch
+        with self.assertRaisesRegex(ValueError, "plan_mismatch"):
+            ssa.parse_precheck_plan(
+                {"servant_id": "800100", "expected_skill_1": "locked", "expected_skill_2": 4, "expected_skill_3": 4},
+                context=fake_ctx,
+            )
+        # Target lower than expected -> plan_mismatch
+        with self.assertRaisesRegex(ValueError, "plan_mismatch"):
+            ssa.parse_precheck_plan(
+                {"servant_id": "800100", "expected_skill_1": 8, "expected_skill_2": 4, "expected_skill_3": 4},
+                context=fake_ctx,
+            )
+        # All slots already at target or 1 -> no_upgrade_needed
+        with self.assertRaisesRegex(ValueError, "no_upgrade_needed"):
+            ssa.parse_precheck_plan(
+                {"servant_id": "800100", "expected_skill_1": 6, "expected_skill_2": 9, "expected_skill_3": 5},
+                context=fake_ctx,
+            )
+
+    def test_f2_prechecker_end_to_end_pass_mismatch_and_unreadable(self):
+        page = _make_list_page([(100, 200, self.target_img)])
+        detail = _make_list_page([(100, 200, self.target_img)])
+
+        def run_case(ocr_texts, expected_slots, target_slots=(6, 9, 1)):
+            frames = [page, page, page, page, page, page, detail, detail]
+            _, state, ctx = self._make_selector(frames, detail_frames={6, 7})
+            idx = {"i": 0}
+
+            def direct(method, param, frame):
+                t = ocr_texts[idx["i"]]
+                idx["i"] += 1
+                if t is None:
+                    return NS(hit=False, all_results=[], filtered_results=[])
+                row = NS(text=t, score=0.98)
+                return NS(hit=True, all_results=[row], filtered_results=[row])
+
+            ctx.run_recognition_direct = direct
+            prechecker = ssa.SkillUpgradePrechecker(
+                ctx, catalog=self.catalog, face_dir=str(self.face_dir), face_base_dir=str(self.face_dir)
+            )
+            attach = {
+                "servant_id": "2300100",
+                "expected_skill_1": expected_slots[0],
+                "expected_skill_2": expected_slots[1],
+                "expected_skill_3": expected_slots[2],
+                "target_skill_1": target_slots[0],
+                "target_skill_2": target_slots[1],
+                "target_skill_3": target_slots[2],
+            }
+            with patch("skill_select_action.time.sleep"):
+                return prechecker.run_precheck(attach), state
+
+        rep_ok, _ = run_case(["等级 4/10", "等级 4/10", "-"], (4, 4, "locked"))
+        self.assertTrue(rep_ok.succeeded, rep_ok.reason)
+        self.assertEqual(rep_ok.status, "precheck_passed")
+        self.assertEqual(rep_ok.actual_levels, (4, 4, None))
+        self.assertTrue(rep_ok.levels_verified)
+        self.assertEqual((rep_ok.model_calls, rep_ok.image_uploads), (0, 0))
+
+        rep_mis, _ = run_case(["等级 5/10", "等级 4/10", "-"], (4, 4, "locked"))
+        self.assertFalse(rep_mis.succeeded)
+        self.assertEqual(rep_mis.status, "level_mismatch")
+
+        rep_unr, _ = run_case([None, "等级 4/10", "-"], (4, 4, "locked"))
+        self.assertFalse(rep_unr.succeeded)
+        self.assertEqual(rep_unr.status, "unverified_levels")
+
+        # Invalid plan must fail closed with 0 screenshots and 0 clicks.
+        rep_bad, state_bad = run_case(["等级 4/10", "等级 4/10", "-"], ("unset", 4, 4))
+        self.assertFalse(rep_bad.succeeded)
+        self.assertEqual(rep_bad.status, "invalid_plan")
+        self.assertEqual(rep_bad.screenshots, 0)
+        self.assertEqual(state_bad["clicks"], [])
+
+    def test_f2_official_mcp_catalog_and_offline_preview_support_all_f2_options(self):
+        import maafgo_mcp
+
+        tasks, options = maafgo_mcp._public_catalog()
+        self.assertIn("技能升级", tasks)
+        self.assertIn("从者技能强化-目标模式", tasks["技能升级"].get("option", []))
+
+        inspected, err = maafgo_mcp._offline(
+            "inspect", {"instanceId": "offline", "catalog": {"task": "技能升级"}}, "tok"
+        )
+        self.assertIsNone(err)
+        by_key = {item["key"]: item for item in inspected["items"]}
+        for required_key in (
+            "从者技能强化-目标模式",
+            "从者技能强化-目标从者ID",
+            "从者技能强化-预期技能1起点",
+            "从者技能强化-预期技能2起点",
+            "从者技能强化-预期技能3起点",
+            "从者技能强化模式",
+            "技能1等级",
+            "技能2等级",
+            "技能3等级",
+        ):
+            self.assertIn(required_key, by_key)
+            self.assertFalse(by_key[required_key]["localOnly"], f"{required_key} must not be localOnly")
+
+        preview, err = maafgo_mcp._offline(
+            "preview",
+            {
+                "instanceId": "offline",
+                "tasks": [
+                    {
+                        "name": "技能升级",
+                        "options": {
+                            "从者技能强化-目标模式": "by_id_verify",
+                            "从者技能强化-目标从者ID": 800100,
+                            "从者技能强化-预期技能1起点": "4",
+                            "从者技能强化-预期技能2起点": "4",
+                            "从者技能强化-预期技能3起点": "locked",
+                            "从者技能强化模式": "custom",
+                            "技能1等级": "6",
+                            "技能2等级": "9",
+                            "技能3等级": "1",
+                        },
+                    }
+                ],
+            },
+            "tok",
+        )
+        self.assertIsNone(err)
+        self.assertEqual(preview["mode"], "offline")
+        self.assertEqual(len(preview["draft"]), 1)
+
+        # Unknown option must still be rejected by official MCP validation.
+        _, bad_err = maafgo_mcp._offline(
+            "preview",
+            {"instanceId": "offline", "tasks": [{"name": "技能升级", "options": {"未知选项": "x"}}]},
+            "tok",
+        )
+        self.assertEqual(bad_err, "unknown_option")
 
 
 if __name__ == "__main__":

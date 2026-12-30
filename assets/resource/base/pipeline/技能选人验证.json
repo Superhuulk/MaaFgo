@@ -26,6 +26,36 @@
     "next": [],
     "doc": "F1 选人与身份核验完成终点（无动作、无出边、零消费）。"
   },
+  "技能强化核验-入口": {
+    "action": {
+      "type": "Custom",
+      "param": {
+        "custom_action": "verify_skill_upgrade_precheck"
+      }
+    },
+    "attach": {
+      "servant_id": "",
+      "expected_skill_1": "unset",
+      "expected_skill_2": "unset",
+      "expected_skill_3": "unset",
+      "apply_filter": false,
+      "reset_to_top": true,
+      "verify_cross_page_duplicates": true,
+      "max_pages": 12
+    },
+    "next": [
+      "技能强化核验-通过"
+    ],
+    "on_error": [
+      "技能选人-失败停止"
+    ],
+    "doc": "F2 消费前核验入口：结合 F1 指定选人与三槽只读 OCR，核对目标从者 ID、预期三槽起点与目标等级计划。结构上不可达任何技能升级、确认、素材选择、投喂或 QP 消耗节点。"
+  },
+  "技能强化核验-通过": {
+    "on_error": [],
+    "next": [],
+    "doc": "F2 消费前核验通过终点（无动作、无出边、零强化、零消耗）。"
+  },
   "技能选人-失败停止": {
     "action": {
       "type": "StopTask"

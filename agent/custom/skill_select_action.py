@@ -7,6 +7,7 @@ confirmations, material selection, feeding, or QP-consuming nodes.
 """
 from dataclasses import dataclass, field
 import os
+import re
 import time
 import traceback
 
@@ -83,25 +84,40 @@ SKILL_LEVEL_SLOT_ROIS = (
 )
 
 
+_SKILL_LEVEL_TOKEN_RE = re.compile(r"(?:等级|等級|Lv\.?|LV\.?)(\d+)/10")
+
+
 def _extract_skill_levels_from_text(text) -> list[int] | None:
-    """Extract all valid skill levels (1..10) from text; return None if any out-of-range level appears."""
-    import re
-    raw = str(text or "").strip()
-    if not raw:
-        return []
+    """Strictly consume the entire normalized slot text as one or more level expressions (1..10).
+
+    Returns None when empty, containing any unparsed prefix/suffix/remnant, or containing
+    any out-of-range level (outside 1..10).
+    """
+    compact = re.sub(r"\s+", "", str(text or ""))
+    if not compact:
+        return None
     levels = []
-    for m in re.finditer(r"(?:等级|等級|Lv\.?|LV\.?)\s*(\d{1,2})\s*/\s*10\b", raw):
+    pos = 0
+    end = len(compact)
+    while pos < end:
+        m = _SKILL_LEVEL_TOKEN_RE.match(compact, pos)
+        if m is None:
+            return None
         lvl = int(m.group(1))
         if not 1 <= lvl <= 10:
             return None
         levels.append(lvl)
-    return levels
+        pos = m.end()
+    return levels if levels else None
 
 
 def parse_skill_level_text(text) -> int | None:
-    """Parse a single active-skill level text like '等级 4/10' or 'Lv.10/10' strictly into 1..10.
+    """Parse a single active-skill slot's trusted OCR text strictly into 1..10.
 
-    Returns None when empty, locked, malformed, out-of-range, or containing conflicting values.
+    Requires the entire whitespace-normalized string to consist solely of valid level
+    expressions (e.g. '等级 4/10', 'Lv.10/10') with a single consistent level value.
+    Returns None when empty, locked, malformed, out-of-range, containing unparsed
+    remnants, or containing conflicting values.
     """
     levels = _extract_skill_levels_from_text(text)
     if not levels:
@@ -1412,5 +1428,265 @@ class VerifySkillServantSelection(CustomAction):
             f"verified={report.identity_verified}({report.identity_source}) "
             f"load={report.template_load_ms}ms reco={report.recognition_ms}ms total={report.elapsed_ms}ms "
             f"model={report.model_calls} uploads={report.image_uploads} reason={report.reason}"
+        )
+        return CustomAction.RunResult(success=report.succeeded)
+
+
+TARGET_LEVEL_NODES = (
+    "自动强化-等级识别1-1",
+    "自动强化-等级识别2-1",
+    "自动强化-等级识别3-1",
+)
+
+
+@dataclass(frozen=True)
+class SkillUpgradePrecheckPlan:
+    servant_id: str
+    expected_levels: tuple[int | str, int | str, int | str]
+    target_levels: tuple[int, int, int]
+    planned_upgrades: tuple[tuple[int, int, int], ...]
+
+
+@dataclass
+class SkillUpgradePrecheckReport:
+    status: str
+    reason: str
+    servant_id: str = ""
+    servant_name: str = ""
+    expected_levels: tuple[int | str, ...] = ()
+    target_levels: tuple[int, ...] = ()
+    actual_levels: tuple[int | None, ...] = ()
+    raw_level_texts: tuple[str, ...] = ()
+    planned_upgrades: tuple[tuple[int, int, int], ...] = ()
+    identity_verified: bool = False
+    identity_source: str | None = None
+    levels_verified: bool = False
+    ready_for_consumption: bool = False
+    selection_status: str = ""
+    screenshots: int = 0
+    candidate_clicks: int = 0
+    elapsed_ms: float = 0.0
+    model_calls: int = 0
+    image_uploads: int = 0
+
+    @property
+    def succeeded(self):
+        return bool(self.status == "precheck_passed" and self.ready_for_consumption)
+
+
+def _parse_expected_slot(raw, slot_idx: int) -> int | str:
+    if isinstance(raw, bool) or raw is None:
+        raise ValueError(f"invalid_plan: 缺少或非法的技能{slot_idx}预期起始等级: {raw!r}")
+    if isinstance(raw, int):
+        if 1 <= raw <= 10:
+            return raw
+        raise ValueError(f"invalid_plan: 技能{slot_idx}预期起始等级须在 1..10 范围内: {raw!r}")
+    text = str(raw).strip().lower()
+    if text == "locked":
+        return "locked"
+    if text in ("", "unset", "none"):
+        raise ValueError(f"invalid_plan: 未提供技能{slot_idx}预期起始等级（必须显式绑定审批起点）")
+    if text.isdigit():
+        val = int(text)
+        if 1 <= val <= 10:
+            return val
+    raise ValueError(f"invalid_plan: 非法的技能{slot_idx}预期起始等级: {raw!r}")
+
+
+def _parse_target_slot(raw, slot_idx: int) -> int:
+    if isinstance(raw, bool) or raw is None:
+        raise ValueError(f"invalid_plan: 缺少或非法的技能{slot_idx}目标等级: {raw!r}")
+    if isinstance(raw, int):
+        val = raw
+    else:
+        text = str(raw).strip()
+        if not text.isdigit():
+            raise ValueError(f"invalid_plan: 非法的技能{slot_idx}目标等级: {raw!r}")
+        val = int(text)
+    if not 1 <= val <= 10:
+        raise ValueError(f"invalid_plan: 技能{slot_idx}目标等级须在 1..10 范围内: {val}")
+    return val
+
+
+def resolve_target_levels_from_context(context, attach) -> tuple[int, int, int]:
+    """Resolve 3-slot target levels from explicit attach keys or official 自动强化-等级识别{1..3}-1 nodes."""
+    targets = []
+    for idx, node_name in enumerate(TARGET_LEVEL_NODES, 1):
+        key = f"target_skill_{idx}"
+        if key in attach and attach[key] is not None:
+            targets.append(_parse_target_slot(attach[key], idx))
+            continue
+        node = (context.get_node_data(node_name) or {}) if context is not None else {}
+        expected_list = ((node.get("recognition") or {}).get("param") or {}).get("expected")
+        if not isinstance(expected_list, list) or not expected_list:
+            raise ValueError(f"invalid_plan: 无法从官方选项节点 {node_name} 解析技能{idx}目标等级")
+        nums = []
+        for item in expected_list:
+            s = str(item).strip()
+            if not s.isdigit():
+                raise ValueError(f"invalid_plan: 官方选项节点 {node_name} 含非法等级项 {item!r}")
+            v = int(s)
+            if not 1 <= v <= 10:
+                raise ValueError(f"invalid_plan: 官方选项节点 {node_name} 等级越界 {v}")
+            nums.append(v)
+        targets.append(min(nums))
+    return (targets[0], targets[1], targets[2])
+
+
+def parse_precheck_plan(attach, *, context=None) -> SkillUpgradePrecheckPlan:
+    """Validate F2 servant_id, 3-slot expected start levels, and 3-slot target levels strictly."""
+    raw_id = attach.get("servant_id")
+    sid = str(raw_id or "").strip()
+    if not sid or not sid.isdigit():
+        raise ValueError(f"invalid_plan: servant_id 必须为明确的从者内部数字 ID，当前为 {raw_id!r}")
+    expected = (
+        _parse_expected_slot(attach.get("expected_skill_1"), 1),
+        _parse_expected_slot(attach.get("expected_skill_2"), 2),
+        _parse_expected_slot(attach.get("expected_skill_3"), 3),
+    )
+    targets = resolve_target_levels_from_context(context, attach)
+    upgrades = []
+    for slot_idx, (exp, tgt) in enumerate(zip(expected, targets), 1):
+        # 1 means 'do not upgrade this slot' per plan §4.
+        if tgt > 1:
+            if exp == "locked":
+                raise ValueError(f"plan_mismatch: 技能{slot_idx}预期未解锁，禁止强化到 {tgt} 级")
+            if tgt < exp:
+                raise ValueError(f"plan_mismatch: 技能{slot_idx}目标等级({tgt})低于预期起始等级({exp})")
+            if tgt > exp:
+                upgrades.append((slot_idx, exp, tgt))
+    if not upgrades:
+        raise ValueError("no_upgrade_needed: 全部技能槽均已达标或设为 1（不提升），无需进入强化")
+    return SkillUpgradePrecheckPlan(
+        servant_id=sid,
+        expected_levels=expected,
+        target_levels=targets,
+        planned_upgrades=tuple(upgrades),
+    )
+
+
+class SkillUpgradePrechecker:
+    """F2 pre-consumption verifier: strict plan check + F1 selection + 3-slot read-only OCR gate."""
+
+    def __init__(self, context, controller=None, *, catalog=None, face_dir=None, face_base_dir=None):
+        self._context = context
+        self._controller = controller if controller is not None else context.tasker.controller
+        self._catalog = catalog
+        self._face_dir = face_dir
+        self._face_base_dir = face_base_dir
+
+    def run_precheck(self, attach) -> SkillUpgradePrecheckReport:
+        started_at = time.perf_counter()
+        report = SkillUpgradePrecheckReport(status="error", reason="未开始")
+        try:
+            try:
+                plan = parse_precheck_plan(attach, context=self._context)
+            except ValueError as exc:
+                msg = str(exc)
+                if ":" in msg:
+                    code, detail = msg.split(":", 1)
+                    report.status = code.strip()
+                    report.reason = detail.strip()
+                else:
+                    report.status, report.reason = "invalid_plan", msg
+                report.elapsed_ms = round((time.perf_counter() - started_at) * 1000.0, 3)
+                return report
+
+            report.servant_id = plan.servant_id
+            report.expected_levels = plan.expected_levels
+            report.target_levels = plan.target_levels
+            report.planned_upgrades = plan.planned_upgrades
+
+            selector = SkillServantSelector(
+                self._context,
+                controller=self._controller,
+                catalog=self._catalog,
+                face_dir=self._face_dir,
+                face_base_dir=self._face_base_dir,
+            )
+            sel_report = selector.run_selection(attach)
+            report.servant_name = sel_report.servant_name
+            report.selection_status = sel_report.status
+            report.identity_verified = sel_report.identity_verified
+            report.identity_source = sel_report.identity_source
+            report.screenshots = sel_report.screenshots
+            report.candidate_clicks = sel_report.candidate_clicks
+            if not sel_report.succeeded or not sel_report.identity_verified:
+                report.status = sel_report.status
+                report.reason = sel_report.reason
+                report.elapsed_ms = round((time.perf_counter() - started_at) * 1000.0, 3)
+                return report
+
+            detail_img = selector._shot()
+            report.screenshots = selector._screenshots
+            if detail_img is None or selector._stopping():
+                report.status = "stopped" if selector._stopping() else "unverified_levels"
+                report.reason = "任务已取消" if selector._stopping() else "消费前等级核验截图失败"
+                report.elapsed_ms = round((time.perf_counter() - started_at) * 1000.0, 3)
+                return report
+            if not selector._is_skill_detail(detail_img):
+                report.status = "wrong_page"
+                report.reason = "消费前等级核验时页面不再是主动技能详情页，已停止"
+                report.elapsed_ms = round((time.perf_counter() - started_at) * 1000.0, 3)
+                return report
+
+            actual, raws = read_skill_levels_readonly(
+                self._context, detail_img, sx=selector.sx, sy=selector.sy
+            )
+            report.actual_levels = actual
+            report.raw_level_texts = raws
+
+            for slot_idx, (exp, act) in enumerate(zip(plan.expected_levels, actual), 1):
+                if exp == "locked":
+                    if act is not None:
+                        report.status = "level_mismatch"
+                        report.reason = f"技能{slot_idx}预期未解锁，但实际读到 {act} 级，已拒绝进入强化"
+                        report.elapsed_ms = round((time.perf_counter() - started_at) * 1000.0, 3)
+                        return report
+                else:
+                    if act is None:
+                        report.status = "unverified_levels"
+                        report.reason = f"技能{slot_idx}预期为 {exp} 级，但当前详情页未能可信读出等级，已拒绝进入强化"
+                        report.elapsed_ms = round((time.perf_counter() - started_at) * 1000.0, 3)
+                        return report
+                    if act != exp:
+                        report.status = "level_mismatch"
+                        report.reason = f"技能{slot_idx}实际等级({act})与审批预期起点({exp})不符，已拒绝进入强化"
+                        report.elapsed_ms = round((time.perf_counter() - started_at) * 1000.0, 3)
+                        return report
+
+            report.levels_verified = True
+            report.ready_for_consumption = True
+            report.status = "precheck_passed"
+            report.reason = (
+                f"消费前核验通过：{report.servant_name}({report.servant_id}) "
+                f"实际三槽={actual} 与审批起点一致，计划提升={list(plan.planned_upgrades)}（F2 零消耗停止）"
+            )
+            report.elapsed_ms = round((time.perf_counter() - started_at) * 1000.0, 3)
+            return report
+        except Exception as exc:
+            report.status = "error"
+            report.reason = f"F2 消费前核验未预期异常: {exc}"
+            mfaalog.error(f"[技能核验] {report.reason}\n{traceback.format_exc()}")
+            report.elapsed_ms = round((time.perf_counter() - started_at) * 1000.0, 3)
+            return report
+
+
+@AgentServer.custom_action("verify_skill_upgrade_precheck")
+class VerifySkillUpgradePrecheck(CustomAction):
+    """CustomAction wrapper for the F2 pre-consumption verification pipeline (zero consumption)."""
+
+    def run(self, context: Context, argv: CustomAction.RunArg) -> CustomAction.RunResult:
+        node = context.get_node_data(argv.node_name) or {}
+        attach = node.get("attach") or {}
+        prechecker = SkillUpgradePrechecker(context.clone())
+        report = prechecker.run_precheck(attach)
+        mfaalog.info(
+            f"[技能核验] status={report.status} id={report.servant_id} "
+            f"exp={report.expected_levels} act={report.actual_levels} tgt={report.target_levels} "
+            f"upgrades={report.planned_upgrades} id_ok={report.identity_verified} lvl_ok={report.levels_verified} "
+            f"ready={report.ready_for_consumption} shots={report.screenshots} clicks={report.candidate_clicks} "
+            f"total={report.elapsed_ms}ms model={report.model_calls} uploads={report.image_uploads} "
+            f"reason={report.reason}"
         )
         return CustomAction.RunResult(success=report.succeeded)

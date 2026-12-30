@@ -1,0 +1,117 @@
+{
+    "option": {
+        "从者技能强化-目标模式": {
+            "type": "select",
+            "label": "目标从者方式",
+            "description": "默认沿用当前界面已选从者；选择指定从者模式时仅执行 F2 消费前核验（选人、身份核验与三槽起点比对），不消耗素材或 QP。",
+            "default": "current",
+            "cases": [
+                {
+                    "name": "current",
+                    "label": "当前界面已选从者"
+                },
+                {
+                    "name": "by_id_verify",
+                    "label": "指定从者（仅消费前核验，不扣料）",
+                    "option": [
+                        "从者技能强化-目标从者ID",
+                        "从者技能强化-预期技能1起点",
+                        "从者技能强化-预期技能2起点",
+                        "从者技能强化-预期技能3起点"
+                    ],
+                    "pipeline_override": {
+                        "自动强化从者技能": {
+                            "next": [
+                                "技能强化核验-入口"
+                            ],
+                            "on_error": [
+                                "技能选人-失败停止"
+                            ]
+                        }
+                    }
+                }
+            ]
+        },
+        "从者技能强化-目标从者ID": {
+            "type": "input",
+            "label": "目标从者内部ID",
+            "description": "填写从者内部数字 ID（非图鉴编号），例如玛修为 800100。",
+            "inputs": [
+                {
+                    "name": "target_servant_id",
+                    "label": "内部数字ID",
+                    "default": "800100",
+                    "pipeline_type": "int",
+                    "verify": "^[0-9]{4,9}$"
+                }
+            ],
+            "pipeline_override": {
+                "技能强化核验-入口": {
+                    "attach": {
+                        "servant_id": "{target_servant_id}"
+                    }
+                }
+            }
+        },
+        "从者技能强化-预期技能1起点": {
+            "type": "select",
+            "label": "预期技能1起始等级",
+            "description": "审批时确认的技能1当前等级；未提供时拒绝继续。",
+            "default": "unset",
+            "cases": [
+                {"name": "unset", "label": "未提供（拒绝执行）", "pipeline_override": {"技能强化核验-入口": {"attach": {"expected_skill_1": "unset"}}}},
+                {"name": "locked", "label": "未解锁", "pipeline_override": {"技能强化核验-入口": {"attach": {"expected_skill_1": "locked"}}}},
+                {"name": "1", "label": "1", "pipeline_override": {"技能强化核验-入口": {"attach": {"expected_skill_1": 1}}}},
+                {"name": "2", "label": "2", "pipeline_override": {"技能强化核验-入口": {"attach": {"expected_skill_1": 2}}}},
+                {"name": "3", "label": "3", "pipeline_override": {"技能强化核验-入口": {"attach": {"expected_skill_1": 3}}}},
+                {"name": "4", "label": "4", "pipeline_override": {"技能强化核验-入口": {"attach": {"expected_skill_1": 4}}}},
+                {"name": "5", "label": "5", "pipeline_override": {"技能强化核验-入口": {"attach": {"expected_skill_1": 5}}}},
+                {"name": "6", "label": "6", "pipeline_override": {"技能强化核验-入口": {"attach": {"expected_skill_1": 6}}}},
+                {"name": "7", "label": "7", "pipeline_override": {"技能强化核验-入口": {"attach": {"expected_skill_1": 7}}}},
+                {"name": "8", "label": "8", "pipeline_override": {"技能强化核验-入口": {"attach": {"expected_skill_1": 8}}}},
+                {"name": "9", "label": "9", "pipeline_override": {"技能强化核验-入口": {"attach": {"expected_skill_1": 9}}}},
+                {"name": "10", "label": "10", "pipeline_override": {"技能强化核验-入口": {"attach": {"expected_skill_1": 10}}}}
+            ]
+        },
+        "从者技能强化-预期技能2起点": {
+            "type": "select",
+            "label": "预期技能2起始等级",
+            "description": "审批时确认的技能2当前等级；未提供时拒绝继续。",
+            "default": "unset",
+            "cases": [
+                {"name": "unset", "label": "未提供（拒绝执行）", "pipeline_override": {"技能强化核验-入口": {"attach": {"expected_skill_2": "unset"}}}},
+                {"name": "locked", "label": "未解锁", "pipeline_override": {"技能强化核验-入口": {"attach": {"expected_skill_2": "locked"}}}},
+                {"name": "1", "label": "1", "pipeline_override": {"技能强化核验-入口": {"attach": {"expected_skill_2": 1}}}},
+                {"name": "2", "label": "2", "pipeline_override": {"技能强化核验-入口": {"attach": {"expected_skill_2": 2}}}},
+                {"name": "3", "label": "3", "pipeline_override": {"技能强化核验-入口": {"attach": {"expected_skill_2": 3}}}},
+                {"name": "4", "label": "4", "pipeline_override": {"技能强化核验-入口": {"attach": {"expected_skill_2": 4}}}},
+                {"name": "5", "label": "5", "pipeline_override": {"技能强化核验-入口": {"attach": {"expected_skill_2": 5}}}},
+                {"name": "6", "label": "6", "pipeline_override": {"技能强化核验-入口": {"attach": {"expected_skill_2": 6}}}},
+                {"name": "7", "label": "7", "pipeline_override": {"技能强化核验-入口": {"attach": {"expected_skill_2": 7}}}},
+                {"name": "8", "label": "8", "pipeline_override": {"技能强化核验-入口": {"attach": {"expected_skill_2": 8}}}},
+                {"name": "9", "label": "9", "pipeline_override": {"技能强化核验-入口": {"attach": {"expected_skill_2": 9}}}},
+                {"name": "10", "label": "10", "pipeline_override": {"技能强化核验-入口": {"attach": {"expected_skill_2": 10}}}}
+            ]
+        },
+        "从者技能强化-预期技能3起点": {
+            "type": "select",
+            "label": "预期技能3起始等级",
+            "description": "审批时确认的技能3当前等级；未提供时拒绝继续。",
+            "default": "unset",
+            "cases": [
+                {"name": "unset", "label": "未提供（拒绝执行）", "pipeline_override": {"技能强化核验-入口": {"attach": {"expected_skill_3": "unset"}}}},
+                {"name": "locked", "label": "未解锁", "pipeline_override": {"技能强化核验-入口": {"attach": {"expected_skill_3": "locked"}}}},
+                {"name": "1", "label": "1", "pipeline_override": {"技能强化核验-入口": {"attach": {"expected_skill_3": 1}}}},
+                {"name": "2", "label": "2", "pipeline_override": {"技能强化核验-入口": {"attach": {"expected_skill_3": 2}}}},
+                {"name": "3", "label": "3", "pipeline_override": {"技能强化核验-入口": {"attach": {"expected_skill_3": 3}}}},
+                {"name": "4", "label": "4", "pipeline_override": {"技能强化核验-入口": {"attach": {"expected_skill_3": 4}}}},
+                {"name": "5", "label": "5", "pipeline_override": {"技能强化核验-入口": {"attach": {"expected_skill_3": 5}}}},
+                {"name": "6", "label": "6", "pipeline_override": {"技能强化核验-入口": {"attach": {"expected_skill_3": 6}}}},
+                {"name": "7", "label": "7", "pipeline_override": {"技能强化核验-入口": {"attach": {"expected_skill_3": 7}}}},
+                {"name": "8", "label": "8", "pipeline_override": {"技能强化核验-入口": {"attach": {"expected_skill_3": 8}}}},
+                {"name": "9", "label": "9", "pipeline_override": {"技能强化核验-入口": {"attach": {"expected_skill_3": 9}}}},
+                {"name": "10", "label": "10", "pipeline_override": {"技能强化核验-入口": {"attach": {"expected_skill_3": 10}}}}
+            ]
+        }
+    }
+}

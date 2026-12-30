@@ -808,6 +808,81 @@ class SkillSelectActionTests(unittest.TestCase):
         self.assertIsNone(ssa.parse_skill_level_text("等级 0/10"))
         self.assertIsNone(ssa.parse_skill_level_text("等级 11/10"))
         self.assertIsNone(ssa.parse_skill_level_text("可以强化"))
+        self.assertIsNone(ssa.parse_skill_level_text("等级 4/10 等级 7/10"))
+
+    def test_f2_read_skill_levels_readonly_confidence_and_uniqueness_contract(self):
+        def make_ocr(*labels, hit=True, score=0.98):
+            rows = [NS(text=t, score=score) for t in labels]
+            return NS(hit=hit, all_results=rows, filtered_results=rows if hit else [])
+
+        cases = [
+            ("normal", make_ocr("等级 4/10"), 4),
+            ("split", make_ocr("等级", "4/10"), 4),
+            ("empty", None, None),
+            ("locked", make_ocr("-"), None),
+            ("invalid", make_ocr("等级 11/10"), None),
+            ("conflict", make_ocr("等级 4/10", "等级 7/10"), None),
+            ("reversed", make_ocr("等级 7/10", "等级 4/10"), None),
+            ("two_in_one", make_ocr("等级 4/10 等级 7/10"), None),
+            ("below_filter", make_ocr("等级 4/10", hit=False, score=0.02), None),
+            (
+                "low_and_good",
+                NS(
+                    hit=True,
+                    all_results=[NS(text="等级 1/10", score=0.02), NS(text="等级 4/10", score=0.99)],
+                    filtered_results=[NS(text="等级 4/10", score=0.99)],
+                ),
+                4,
+            ),
+        ]
+        for label, first_res, expected in cases:
+            with self.subTest(label=label):
+                seq = [first_res, make_ocr("等级 6/10"), make_ocr("等级 10/10")]
+                idx = {"i": 0}
+
+                def direct(method, param, frame):
+                    out = seq[idx["i"]]
+                    idx["i"] += 1
+                    return out
+
+                levels, _ = ssa.read_skill_levels_readonly(NS(run_recognition_direct=direct), object())
+                self.assertEqual(levels, (expected, 6, 10))
+
+    def test_p1_entry_wait_failure_and_action_internal_retry_abort(self):
+        page = _make_list_page([(100, 200, self.target_img)])
+        empty = _make_list_page([], bg_shift=310)
+        # 1. _wait_for_skill_list must stop if 搓丸子网络-等待恢复 fails.
+        selector, state, ctx = self._make_selector([empty, page, page, page], not_list_frames={0}, detail_frames={3})
+        orig_run = ctx.run_task
+
+        def fail_wait(entry, pipeline_override=None):
+            if entry == "搓丸子网络-等待恢复":
+                return NS(status=NS(succeeded=False), nodes=[])
+            return orig_run(entry, pipeline_override)
+
+        ctx.run_task = fail_wait
+        with patch("skill_select_action.time.sleep"):
+            report = selector.run_selection({"servant_id": "2300100"})
+        self.assertEqual(report.status, "error")
+        self.assertEqual(state["swipes"], 0)
+        self.assertEqual(state["clicks"], [])
+
+        # 2. _run_step must return False if 搓丸子网络-重试 fired inside an action step.
+        selector2, state2, ctx2 = self._make_selector([page, page, empty, empty, empty, empty, page, page], detail_frames={7})
+        retries = {"n": 0}
+        orig_run2 = ctx2.run_task
+
+        def retry_in_swipe(entry, pipeline_override=None):
+            if entry == "技能选人-列表下滑" and retries["n"] == 0:
+                retries["n"] = 1
+            return orig_run2(entry, pipeline_override)
+
+        ctx2.run_task = retry_in_swipe
+        ctx2.get_hit_count = lambda n: retries["n"] if n == "搓丸子网络-重试" else 0
+        with patch("skill_select_action.time.sleep"):
+            report2 = selector2.run_selection({"servant_id": "2300100"})
+        self.assertEqual(report2.status, "error")
+        self.assertEqual(state2["clicks"], [])
 
 
 if __name__ == "__main__":

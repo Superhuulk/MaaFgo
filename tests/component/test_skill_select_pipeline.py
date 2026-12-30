@@ -384,6 +384,67 @@ class SkillSelectPipelineTests(unittest.TestCase):
         finally:
             tasker.post_stop().wait()
 
+    def test_pipeline_network_retry_aborts_stale_action_without_jumpback(self):
+        import maa.custom_action as mca
+
+        tools_dir = str(ROOT / "tools")
+        if tools_dir not in sys.path:
+            sys.path.insert(0, tools_dir)
+        import verify_f1_live as cli
+
+        resource = cli._load_fork_cn_resource()
+        controller = MemoryController()
+        self.assertTrue(controller.post_connection().wait().succeeded)
+        tasker = Tasker()
+        self.assertTrue(tasker.bind(resource, controller))
+        sa = cli.sa
+        retry_node = "搓丸子网络-重试"
+        results = {}
+        current_op = {"name": ""}
+
+        class SimAction(mca.CustomAction):
+            def run(self, context, argv):
+                context.clear_hit_count(retry_node)
+                sel = sa.SkillServantSelector(context)
+                op = current_op["name"]
+                entry = f"技能选人-{op}"
+                terminal = f"{entry}执行"
+                override = {terminal: {"action": {"param": {"target": [155, 255, 1, 1]}}}} if op == "点击候选" else {}
+                ok = sel._run_step(entry, terminal, reset=(terminal,), override=override)
+                results[op] = (ok, context.get_hit_count(retry_node), list(controller.inputs))
+                return mca.CustomAction.RunResult(success=True)
+
+        action = SimAction()
+        self.assertTrue(resource.register_custom_action("_f1_net_sim", action))
+        try:
+            for op in ("点击候选", "关闭列表", "列表下滑"):
+                current_op["name"] = op
+                controller.inputs.clear()
+                override = {
+                    "_f1_net_sim": {
+                        "action": {"type": "Custom", "param": {"custom_action": "_f1_net_sim"}},
+                        "next": [],
+                        "on_error": [],
+                    },
+                    retry_node: {
+                        "recognition": {"type": "DirectHit"},
+                        "enabled": True,
+                        "max_hit": 1,
+                        "post_delay": 0,
+                        "action": {"type": "Click", "param": {"target": [888, 555, 1, 1]}},
+                    },
+                    sa.NETWORK_EXHAUSTED_NODE: {"enabled": False},
+                    "技能选人-误入其他页停止": {"enabled": False},
+                    sa.LIST_READY_NODE: {"recognition": {"type": "DirectHit"}},
+                }
+                self.assertTrue(tasker.post_task("_f1_net_sim", override).wait().succeeded)
+                ok, hits, inputs = results[op]
+                self.assertFalse(ok, f"{op} must abort when network retry fires")
+                self.assertEqual(hits, 1)
+                self.assertEqual(inputs, [(888, 555)], f"{op} must not execute stale action after retry")
+        finally:
+            tasker.post_stop().wait()
+
 
 if __name__ == "__main__":
     unittest.main()

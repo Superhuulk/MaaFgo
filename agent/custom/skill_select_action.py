@@ -83,26 +83,38 @@ SKILL_LEVEL_SLOT_ROIS = (
 )
 
 
-def parse_skill_level_text(text) -> int | None:
-    """Parse a single active-skill level text like '等级 4/10' or 'Lv.10/10' strictly into 1..10.
-
-    Returns None when empty, locked, or malformed (never guesses a level).
-    """
+def _extract_skill_levels_from_text(text) -> list[int] | None:
+    """Extract all valid skill levels (1..10) from text; return None if any out-of-range level appears."""
     import re
     raw = str(text or "").strip()
     if not raw:
+        return []
+    levels = []
+    for m in re.finditer(r"(?:等级|等級|Lv\.?|LV\.?)\s*(\d{1,2})\s*/\s*10\b", raw):
+        lvl = int(m.group(1))
+        if not 1 <= lvl <= 10:
+            return None
+        levels.append(lvl)
+    return levels
+
+
+def parse_skill_level_text(text) -> int | None:
+    """Parse a single active-skill level text like '等级 4/10' or 'Lv.10/10' strictly into 1..10.
+
+    Returns None when empty, locked, malformed, out-of-range, or containing conflicting values.
+    """
+    levels = _extract_skill_levels_from_text(text)
+    if not levels:
         return None
-    m = re.search(r"(?:等级|等級|Lv\.?|LV\.?)\s*(\d{1,2})\s*/\s*10\b", raw)
-    if not m:
-        return None
-    lvl = int(m.group(1))
-    return lvl if 1 <= lvl <= 10 else None
+    unique = set(levels)
+    return next(iter(unique)) if len(unique) == 1 else None
 
 
 def read_skill_levels_readonly(context, detail_img, *, sx=1.0, sy=1.0):
     """Read the 3 active-skill slot levels (1..10 or None if locked/unreadable) with zero side effects.
 
-    Requires detail_img to already be verified as the active-skill detail page.
+    Trusts ONLY MaaFramework hit=True and filtered_results (never recovers rejected all_results),
+    and requires a single unambiguous, non-contradictory level per slot.
     Returns (levels_tuple, raw_texts_tuple) of length 3.
     """
     if detail_img is None or context is None:
@@ -118,17 +130,39 @@ def read_skill_levels_readonly(context, detail_img, *, sx=1.0, sy=1.0):
             max(1, int(round(h * sy))),
         )
         res = context.run_recognition_direct("OCR", mp.JOCR(roi=roi), detail_img)
-        texts = [getattr(it, "text", "") for it in (res.all_results if res and res.all_results else [])]
-        joined = " ".join(t for t in texts if t).strip()
+        if res is None or not bool(getattr(res, "hit", False)):
+            raws.append("")
+            levels.append(None)
+            continue
+        filtered = list(getattr(res, "filtered_results", None) or ())
+        texts = [str(getattr(it, "text", "") or "").strip() for it in filtered]
+        texts = [t for t in texts if t]
+        joined = " ".join(texts).strip()
         raws.append(joined)
-        parsed = None
+        if not texts:
+            levels.append(None)
+            continue
+        # Extract from every trusted filtered item first; only fall back to joined
+        # fragments (e.g. ['等级', '4/10']) when no individual item contained a level.
+        found = []
+        invalid = False
         for t in texts:
-            parsed = parse_skill_level_text(t)
-            if parsed is not None:
+            item_levels = _extract_skill_levels_from_text(t)
+            if item_levels is None:
+                invalid = True
                 break
-        if parsed is None and joined:
-            parsed = parse_skill_level_text(joined)
-        levels.append(parsed)
+            found.extend(item_levels)
+        if invalid:
+            levels.append(None)
+            continue
+        if not found and len(texts) > 1:
+            joined_levels = _extract_skill_levels_from_text(joined)
+            if joined_levels is None:
+                levels.append(None)
+                continue
+            found.extend(joined_levels)
+        unique = set(found)
+        levels.append(next(iter(unique)) if len(unique) == 1 else None)
     return tuple(levels), tuple(raws)
 
 
@@ -360,8 +394,12 @@ class SkillServantSelector:
             return False
         for name in reset:
             self._context.clear_hit_count(name)
+        retries_before = self._context.get_hit_count("搓丸子网络-重试")
         detail = self._context.run_task(entry, pipeline_override=override or {})
         if self._stopping() or self._context.get_hit_count(NETWORK_EXHAUSTED_NODE) > 0:
+            return False
+        # Any network retry inside an action step invalidates pre-verified coordinates or scan continuity.
+        if entry != "搓丸子网络-等待恢复" and self._context.get_hit_count("搓丸子网络-重试") != retries_before:
             return False
         return bool(
             detail is not None
@@ -486,9 +524,13 @@ class SkillServantSelector:
                 return None
             if time.monotonic() >= deadline or attempt + 1 >= MAX_ENTRY_CHECKS:
                 break
-            self._run_step("搓丸子网络-等待恢复", "搓丸子网络-界面无通信弹窗")
+            network_ok = self._run_step("搓丸子网络-等待恢复", "搓丸子网络-界面无通信弹窗")
             if self._stopping():
                 report.status, report.reason = "stopped", "任务已取消"
+                return None
+            if not network_ok:
+                report.status = "error"
+                report.reason = "入口等待网络恢复未确认完成，已停止"
                 return None
             time.sleep(DEFAULT_POLL_INTERVAL_S)
         report.status = "wrong_page"

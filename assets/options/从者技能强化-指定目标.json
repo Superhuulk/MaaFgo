@@ -17,16 +17,15 @@
                         "从者技能强化-目标从者ID",
                         "从者技能强化-预期技能1起点",
                         "从者技能强化-预期技能2起点",
-                        "从者技能强化-预期技能3起点"
+                        "从者技能强化-预期技能3起点",
+                        "从者技能强化-确认目标全满"
                     ],
                     "pipeline_override": {
                         "自动强化从者技能": {
                             "next": [
                                 "技能强化核验-入口"
                             ],
-                            "on_error": [
-                                "技能选人-失败停止"
-                            ]
+                            "on_error": []
                         }
                     }
                 }
@@ -35,14 +34,14 @@
         "从者技能强化-目标从者ID": {
             "type": "input",
             "label": "目标从者内部ID",
-            "description": "填写从者内部数字 ID（非图鉴编号），例如玛修为 800100。",
+            "description": "填写从者内部数字 ID（非图鉴编号），例如玛修为 800100。默认 0 为不可执行占位值。",
             "inputs": [
                 {
                     "name": "target_servant_id",
                     "label": "内部数字ID",
-                    "default": "800100",
+                    "default": "0",
                     "pipeline_type": "int",
-                    "verify": "^[0-9]{4,9}$"
+                    "verify": "^(?:0|[1-9][0-9]{5,8})$"
                 }
             ],
             "pipeline_override": {
@@ -52,6 +51,36 @@
                     }
                 }
             }
+        },
+        "从者技能强化-确认目标全满": {
+            "type": "switch",
+            "label": "确认三技能目标均为10级",
+            "description": "默认关闭以防止遗漏目标等级时意外回落为 10/10/10 全满；仅在明确要求三槽均升至 10 级时开启。",
+            "default_case": "No",
+            "cases": [
+                {
+                    "name": "No",
+                    "label": "否",
+                    "pipeline_override": {
+                        "技能强化核验-入口": {
+                            "attach": {
+                                "allow_all_ten": false
+                            }
+                        }
+                    }
+                },
+                {
+                    "name": "Yes",
+                    "label": "是（确认10/10/10）",
+                    "pipeline_override": {
+                        "技能强化核验-入口": {
+                            "attach": {
+                                "allow_all_ten": true
+                            }
+                        }
+                    }
+                }
+            ]
         },
         "从者技能强化-预期技能1起点": {
             "type": "select",

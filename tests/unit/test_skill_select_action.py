@@ -892,13 +892,17 @@ class SkillSelectActionTests(unittest.TestCase):
         self.assertEqual(state2["clicks"], [])
 
     def test_f2_precheck_plan_validation_and_official_target_resolution(self):
-        fake_ctx = NS(
-            get_node_data=lambda n: {
-                "自动强化-等级识别1-1": {"recognition": {"param": {"expected": ["6", "7", "8", "9", "10"]}}},
-                "自动强化-等级识别2-1": {"recognition": {"param": {"expected": ["9", "10"]}}},
-                "自动强化-等级识别3-1": {"recognition": {"param": {"expected": ["1", "2", "3", "4", "5", "6", "7", "8", "9", "10"]}}},
-            }.get(n, {})
-        )
+        def make_nodes(t1, t2, t3):
+            out = {}
+            for idx, k in enumerate((t1, t2, t3), 1):
+                out[f"自动强化-等级识别{idx}-1"] = {"recognition": {"param": {"expected": [str(v) for v in range(k, 11)]}}}
+                out[f"自动强化-等级识别{idx}-2"] = {
+                    "recognition": {"param": {"expected": [f"Lv. {k}/10", *[f"{v}/10" for v in range(k, 11)]]}}
+                }
+            return out
+
+        nodes = make_nodes(6, 9, 1)
+        fake_ctx = NS(get_node_data=lambda n: nodes.get(n, {}))
         plan = ssa.parse_precheck_plan(
             {"servant_id": "800100", "expected_skill_1": 4, "expected_skill_2": 4, "expected_skill_3": "locked"},
             context=fake_ctx,
@@ -907,6 +911,46 @@ class SkillSelectActionTests(unittest.TestCase):
         self.assertEqual(plan.target_levels, (6, 9, 1))
         self.assertEqual(plan.planned_upgrades, ((1, 4, 6), (2, 4, 9)))
 
+        # Placeholder servant_id=0 -> invalid_plan
+        with self.assertRaisesRegex(ValueError, "invalid_plan"):
+            ssa.parse_precheck_plan(
+                {"servant_id": "0", "expected_skill_1": 4, "expected_skill_2": 4, "expected_skill_3": 4},
+                context=fake_ctx,
+            )
+        # Side-channel target_skill_* bypass -> invalid_plan
+        with self.assertRaisesRegex(ValueError, "invalid_plan"):
+            ssa.parse_precheck_plan(
+                {"servant_id": "800100", "expected_skill_1": 4, "expected_skill_2": 4, "expected_skill_3": 4, "target_skill_1": 8},
+                context=fake_ctx,
+            )
+        # Disagreement between -1 and -2 OCR nodes -> invalid_plan
+        bad_pair = make_nodes(6, 9, 1)
+        bad_pair["自动强化-等级识别1-2"]["recognition"]["param"]["expected"] = ["Lv. 10/10", "10/10"]
+        with self.assertRaisesRegex(ValueError, "invalid_plan"):
+            ssa.parse_precheck_plan(
+                {"servant_id": "800100", "expected_skill_1": 4, "expected_skill_2": 4, "expected_skill_3": 4},
+                context=NS(get_node_data=lambda n: bad_pair.get(n, {})),
+            )
+        # Gaps in expected set -> invalid_plan
+        gapped = make_nodes(6, 9, 1)
+        gapped["自动强化-等级识别1-1"]["recognition"]["param"]["expected"] = ["6", "10"]
+        with self.assertRaisesRegex(ValueError, "invalid_plan"):
+            ssa.parse_precheck_plan(
+                {"servant_id": "800100", "expected_skill_1": 4, "expected_skill_2": 4, "expected_skill_3": 4},
+                context=NS(get_node_data=lambda n: gapped.get(n, {})),
+            )
+        # Default 10/10/10 without allow_all_ten=True -> invalid_plan; with allow_all_ten=True -> accepted
+        all_ten_ctx = NS(get_node_data=lambda n: make_nodes(10, 10, 10).get(n, {}))
+        with self.assertRaisesRegex(ValueError, "invalid_plan"):
+            ssa.parse_precheck_plan(
+                {"servant_id": "800100", "expected_skill_1": 4, "expected_skill_2": 4, "expected_skill_3": 4},
+                context=all_ten_ctx,
+            )
+        plan_ten = ssa.parse_precheck_plan(
+            {"servant_id": "800100", "expected_skill_1": 4, "expected_skill_2": 4, "expected_skill_3": 4, "allow_all_ten": True},
+            context=all_ten_ctx,
+        )
+        self.assertEqual(plan_ten.target_levels, (10, 10, 10))
         # Unset expected level -> invalid_plan
         with self.assertRaisesRegex(ValueError, "invalid_plan"):
             ssa.parse_precheck_plan(
@@ -936,14 +980,29 @@ class SkillSelectActionTests(unittest.TestCase):
         page = _make_list_page([(100, 200, self.target_img)])
         detail = _make_list_page([(100, 200, self.target_img)])
 
-        def run_case(ocr_texts, expected_slots, target_slots=(6, 9, 1)):
-            frames = [page, page, page, page, page, page, detail, detail]
-            _, state, ctx = self._make_selector(frames, detail_frames={6, 7})
+        def target_nodes(t1, t2, t3):
+            out = {}
+            for idx, k in enumerate((t1, t2, t3), 1):
+                out[f"自动强化-等级识别{idx}-1"] = {"recognition": {"param": {"expected": [str(v) for v in range(k, 11)]}}}
+                out[f"自动强化-等级识别{idx}-2"] = {
+                    "recognition": {"param": {"expected": [f"Lv. {k}/10", *[f"{v}/10" for v in range(k, 11)]]}}
+                }
+            return out
+
+        def run_case(ocr_texts, expected_slots, target_slots=(6, 9, 1), *, stop_on_last_slot=False):
+            frames = [page, page, page, page, page, page, detail]
+            _, state, ctx = self._make_selector(frames, detail_frames={6})
+            t_nodes = target_nodes(*target_slots)
+            orig_get = ctx.get_node_data
+            ctx.get_node_data = lambda n: t_nodes.get(n) or orig_get(n)
             idx = {"i": 0}
 
             def direct(method, param, frame):
-                t = ocr_texts[idx["i"]]
+                slot = idx["i"]
+                t = ocr_texts[slot]
                 idx["i"] += 1
+                if stop_on_last_slot and slot == 2:
+                    ctx.tasker.stopping = True
                 if t is None:
                     return NS(hit=False, all_results=[], filtered_results=[])
                 row = NS(text=t, score=0.98)
@@ -958,9 +1017,6 @@ class SkillSelectActionTests(unittest.TestCase):
                 "expected_skill_1": expected_slots[0],
                 "expected_skill_2": expected_slots[1],
                 "expected_skill_3": expected_slots[2],
-                "target_skill_1": target_slots[0],
-                "target_skill_2": target_slots[1],
-                "target_skill_3": target_slots[2],
             }
             with patch("skill_select_action.time.sleep"):
                 return prechecker.run_precheck(attach), state
@@ -969,8 +1025,20 @@ class SkillSelectActionTests(unittest.TestCase):
         self.assertTrue(rep_ok.succeeded, rep_ok.reason)
         self.assertEqual(rep_ok.status, "precheck_passed")
         self.assertEqual(rep_ok.actual_levels, (4, 4, None))
+        self.assertEqual(rep_ok.screenshots, 7)  # Reuses verified detail frame (0 extra shot)
         self.assertTrue(rep_ok.levels_verified)
         self.assertEqual((rep_ok.model_calls, rep_ok.image_uploads), (0, 0))
+
+        # Expected locked must reject missing/garbage/conflict (never treat unreadable as locked)
+        for bad_lock in (None, "无法识别", "等级4/10 等级7/10"):
+            rep_bad_lock, _ = run_case(["等级 4/10", "等级 4/10", bad_lock], (4, 4, "locked"))
+            self.assertFalse(rep_bad_lock.succeeded, f"expected locked must reject {bad_lock!r}")
+            self.assertEqual(rep_bad_lock.status, "unverified_levels")
+
+        # Cancellation during last slot OCR must stop and never return ready_for_consumption
+        rep_stop, _ = run_case(["等级 4/10", "等级 4/10", "等级 4/10"], (4, 4, 4), stop_on_last_slot=True)
+        self.assertFalse(rep_stop.succeeded)
+        self.assertEqual(rep_stop.status, "stopped")
 
         rep_mis, _ = run_case(["等级 5/10", "等级 4/10", "-"], (4, 4, "locked"))
         self.assertFalse(rep_mis.succeeded)

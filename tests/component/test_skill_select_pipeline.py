@@ -472,6 +472,42 @@ class SkillSelectPipelineTests(unittest.TestCase):
                 any(node_name.startswith(p) for p in forbidden_prefixes),
                 f"F2 precheck entry must not reach consumption node {node_name}",
             )
+        # P1-B: F2 entry must propagate failure natively (no StopTask on_error swallowing failure).
+        self.assertEqual(nodes["技能强化核验-入口"].get("on_error"), [])
+
+    def test_f2_precheck_failure_propagates_as_framework_job_failure(self):
+        tools_dir = str(ROOT / "tools")
+        if tools_dir not in sys.path:
+            sys.path.insert(0, tools_dir)
+        import verify_f1_live as cli
+
+        resource = cli._load_fork_cn_resource()
+        controller = MemoryController()
+        self.assertTrue(controller.post_connection().wait().succeeded)
+        tasker = Tasker()
+        self.assertTrue(tasker.bind(resource, controller))
+        action = cli.sa.VerifySkillUpgradePrecheck()
+        self.assertTrue(resource.register_custom_action("verify_skill_upgrade_precheck", action))
+        try:
+            job = tasker.post_task(
+                "自动强化从者技能",
+                {
+                    "自动强化从者技能": {"next": ["技能强化核验-入口"], "on_error": []},
+                    "技能强化核验-入口": {
+                        "attach": {
+                            "servant_id": 800100,
+                            "expected_skill_1": "unset",
+                            "expected_skill_2": 4,
+                            "expected_skill_3": 4,
+                        }
+                    },
+                },
+            ).wait()
+            _ = action
+            self.assertFalse(job.succeeded)
+            self.assertEqual(controller.inputs, [])
+        finally:
+            tasker.post_stop().wait()
 
 
 if __name__ == "__main__":

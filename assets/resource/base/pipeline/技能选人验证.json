@@ -38,6 +38,7 @@
       "expected_skill_1": "unset",
       "expected_skill_2": "unset",
       "expected_skill_3": "unset",
+      "allow_all_ten": false,
       "apply_filter": false,
       "reset_to_top": true,
       "verify_cross_page_duplicates": true,
@@ -46,9 +47,7 @@
     "next": [
       "技能强化核验-通过"
     ],
-    "on_error": [
-      "技能选人-失败停止"
-    ],
+    "on_error": [],
     "doc": "F2 消费前核验入口：结合 F1 指定选人与三槽只读 OCR，核对目标从者 ID、预期三槽起点与目标等级计划。结构上不可达任何技能升级、确认、素材选择、投喂或 QP 消耗节点。"
   },
   "技能强化核验-通过": {

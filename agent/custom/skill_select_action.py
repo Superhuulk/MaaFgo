@@ -574,35 +574,38 @@ class SkillServantSelector:
             time.sleep(DEFAULT_POLL_INTERVAL_S)
         return None
 
-    def _verify_detail_same_name_portrait(
-        self, detail_img, templates, same_name_peers, get_competitors, config, report,
-        *, face_files=(), catalog=None,
+    def _verify_detail_portrait_against_peers(
+        self, detail_img, templates, peers, config, report,
+        *, face_files=(), catalog=None, require_peers=True, cached_list_competitors=None,
     ):
-        """Require independent detail-page visual proof whenever same-name peers exist.
+        """Verify detail_img's detail_portrait_roi positively matches target and beats confusable peers.
 
-        Evaluates target and same-name peers symmetrically over the full detail_portrait_roi
-        at every evaluated scale (list scale and, when distinct, the 0.60x standing-art scale).
-        A weak plain match (< masked_threshold) can never alone prove internal ID, and any
-        competitor within min_score_margin anywhere in detail_portrait_roi rejects.
+        Evaluates target and peers symmetrically over the full detail_portrait_roi at every
+        evaluated scale (list scale and, when distinct, the 0.60x standing-art scale).
+        A weak plain match (< masked_threshold) never proves identity, and any peer within
+        min_score_margin anywhere in detail_portrait_roi rejects.
         """
-        if not same_name_peers:
+        if require_peers and not peers:
             return True
-        if catalog is None:
-            report.status = "unverified_identity"
-            report.reason = "存在同名从者，但缺少目录信息以构建对称竞争对照，已拒绝自动核实（请手选）"
+        if peers and catalog is None:
+            if report is not None:
+                report.status = "unverified_identity"
+                report.reason = "存在同名或易混淆从者，但缺少目录信息以构建对称竞争对照，已拒绝自动核实（请手选）"
             return False
 
         comp_files = []
-        for peer in same_name_peers:
-            peer_owned, _ = collect_unique_servant_face_files(
-                peer, self._face_dir, self._face_base_dir, catalog=catalog
-            )
-            comp_files.extend(peer_owned)
-        comp_files = list(dict.fromkeys(comp_files))
-        if not comp_files:
-            report.status = "unverified_identity"
-            report.reason = "存在同名从者，但缺少同名对照头像模板，无法独立核验内部 ID（请手选）"
-            return False
+        if peers:
+            for peer in peers:
+                peer_owned, _ = collect_unique_servant_face_files(
+                    peer, self._face_dir, self._face_base_dir, catalog=catalog
+                )
+                comp_files.extend(peer_owned)
+            comp_files = list(dict.fromkeys(comp_files))
+            if require_peers and not comp_files:
+                if report is not None:
+                    report.status = "unverified_identity"
+                    report.reason = "存在同名从者，但缺少同名对照头像模板，无法独立核验内部 ID（请手选）"
+                return False
 
         scales_to_check = [self.card_scale]
         if face_files and abs(self.card_scale - DETAIL_STANDING_FACE_SCALE) > 0.05:
@@ -611,11 +614,10 @@ class SkillServantSelector:
         best_target_score = -1.0
         best_target_tpl = ""
         best_target_ambiguous = False
-        best_comp_score = -1.0
-        best_comp_tpl = ""
 
         t0 = time.perf_counter()
         try:
+            # 1. Evaluate target across all candidate scales first; skip competitor scan if target lacks strong proof.
             for sc in scales_to_check:
                 if abs(sc - self.card_scale) <= 1e-6:
                     t_tpls = templates
@@ -624,11 +626,7 @@ class SkillServantSelector:
                         face_files, self._face_dir, self._face_base_dir,
                         self.sx * sc, self.sy * sc,
                     )
-                c_tpls, _ = load_scaled_portraits(
-                    comp_files, self._face_dir, self._face_base_dir,
-                    self.sx * sc, self.sy * sc,
-                )
-                if not t_tpls or not c_tpls:
+                if not t_tpls:
                     continue
                 cluster_r = max(16, int(round(48 * sc)))
                 t_res = find_portrait_candidates(
@@ -643,86 +641,72 @@ class SkillServantSelector:
                     min_score_margin=config.min_score_margin,
                     mask_fn=portrait_mask,
                 )
-                c_res = find_portrait_candidates(
-                    detail_img,
-                    c_tpls,
-                    roi=config.detail_portrait_roi,
-                    sx=self.sx,
-                    sy=self.sy,
-                    plain_threshold=config.plain_threshold,
-                    masked_threshold=config.masked_threshold,
-                    cluster_radius_px=cluster_r,
-                    min_score_margin=config.min_score_margin,
-                    mask_fn=portrait_mask,
-                )
                 if t_res.candidates and t_res.candidates[0].score > best_target_score:
                     best_target_score = t_res.candidates[0].score
                     best_target_tpl = t_res.candidates[0].template
                     best_target_ambiguous = t_res.ambiguous_similarity
-                if c_res.best_score > best_comp_score:
-                    best_comp_score = c_res.best_score
-                    best_comp_tpl = c_res.best_template
-        finally:
-            self._recognition_ms += (time.perf_counter() - t0) * 1000.0
 
-        # Weak plain hits (< masked_threshold) cannot independently prove internal ID.
-        if best_target_score < config.masked_threshold or best_target_ambiguous:
-            report.status = "unverified_identity"
-            report.reason = (
-                f"存在同名从者，详情页目标视觉证据不足 ({best_target_score:.3f} < {config.masked_threshold:.3f})，"
-                "已拒绝自动核实（请手选）"
-            )
-            return False
-        if best_comp_score >= best_target_score - config.min_score_margin:
-            report.status = "unverified_identity"
-            report.reason = (
-                f"详情页目标 ({best_target_score:.3f}, {best_target_tpl}) 与同名从者 "
-                f"({best_comp_score:.3f}, {best_comp_tpl}) 区分度不足 {config.min_score_margin:.2f}，已拒绝核实"
-            )
-            return False
-        return True
+            # Weak plain hits (< masked_threshold) cannot independently prove internal ID.
+            if best_target_score < config.masked_threshold or best_target_ambiguous:
+                if report is not None:
+                    report.status = "unverified_identity"
+                    report.reason = (
+                        f"详情页目标视觉证据不足 ({best_target_score:.3f} < {config.masked_threshold:.3f})，"
+                        "已拒绝自动核实（请手选）"
+                    )
+                return False
 
-    def _detail_frame_matches_target_portrait(self, frame, templates, config, *, face_files=()):
-        """Confirm frame's detail_portrait_roi positively matches the target servant."""
-        if frame is None or not templates:
-            return False
-        scales = [self.card_scale]
-        if face_files and abs(self.card_scale - DETAIL_STANDING_FACE_SCALE) > 0.05:
-            scales.append(DETAIL_STANDING_FACE_SCALE)
-        t0 = time.perf_counter()
-        try:
-            for sc in scales:
-                if abs(sc - self.card_scale) <= 1e-6:
-                    t_tpls = templates
+            if not comp_files:
+                return True
+
+            # 2. Evaluate peers symmetrically over the full detail_portrait_roi with early-exit on contradiction.
+            x, y, rw, rh = config.detail_portrait_roi
+            x0 = max(0, int(round(x * self.sx)))
+            y0 = max(0, int(round(y * self.sy)))
+            x1 = min(detail_img.shape[1], x0 + int(round(rw * self.sx)))
+            y1 = min(detail_img.shape[0], y0 + int(round(rh * self.sy)))
+            detail_region = detail_img[y0:y1, x0:x1]
+            if detail_region.size == 0:
+                return False
+            reject_floor = best_target_score - config.min_score_margin
+
+            for sc in scales_to_check:
+                if cached_list_competitors is not None and abs(sc - self.card_scale) <= 1e-6:
+                    c_tpls = cached_list_competitors()
                 else:
-                    t_tpls, _ = load_scaled_portraits(
-                        face_files, self._face_dir, self._face_base_dir,
+                    c_tpls, _ = load_scaled_portraits(
+                        comp_files, self._face_dir, self._face_base_dir,
                         self.sx * sc, self.sy * sc,
                     )
-                if not t_tpls:
+                if not c_tpls:
                     continue
-                cluster_r = max(16, int(round(48 * sc)))
-                res = find_portrait_candidates(
-                    frame,
-                    t_tpls,
-                    roi=config.detail_portrait_roi,
-                    sx=self.sx,
-                    sy=self.sy,
-                    plain_threshold=config.plain_threshold,
-                    masked_threshold=config.masked_threshold,
-                    cluster_radius_px=cluster_r,
-                    min_score_margin=config.min_score_margin,
-                    mask_fn=portrait_mask,
-                )
-                if res.candidates and res.candidates[0].score >= config.masked_threshold and not res.ambiguous_similarity:
-                    return True
-            return False
+                for cname, ctpl in c_tpls:
+                    ch, cw = ctpl.shape[:2]
+                    if detail_region.shape[0] < ch or detail_region.shape[1] < cw:
+                        continue
+                    best_c = -1.0
+                    if ch == cw:
+                        scores_m = cv2.matchTemplate(detail_region, ctpl, cv2.TM_CCOEFF_NORMED, mask=portrait_mask(cw, ch))
+                        scores_m[~np.isfinite(scores_m)] = -1.0
+                        best_c = max(best_c, float(cv2.minMaxLoc(scores_m)[1]))
+                    if best_c < reject_floor:
+                        scores_p = cv2.matchTemplate(detail_region, ctpl, cv2.TM_CCOEFF_NORMED)
+                        best_c = max(best_c, float(cv2.minMaxLoc(scores_p)[1]))
+                    if best_c >= reject_floor:
+                        if report is not None:
+                            report.status = "unverified_identity"
+                            report.reason = (
+                                f"详情页目标 ({best_target_score:.3f}, {best_target_tpl}) 与同名/易混淆从者 "
+                                f"({best_c:.3f}, {cname}) 区分度不足 {config.min_score_margin:.2f}，已拒绝核实"
+                            )
+                        return False
+            return True
         finally:
             self._recognition_ms += (time.perf_counter() - t0) * 1000.0
 
     def _verify_identity(
         self, servant, config, report,
-        *, templates=(), same_name_peers=(), get_competitors=None, face_files=(), catalog=None,
+        *, templates=(), same_name_peers=(), confusable_peers=(), get_competitors=None, face_files=(), catalog=None,
     ):
         patterns_card = servant_name_patterns(servant, include_card_name=True)
         patterns_profile = servant_name_patterns(servant, include_card_name=False)
@@ -790,15 +774,17 @@ class SkillServantSelector:
                     verified_frame = post_profile_img
                 elif self._reco(CARD_NAME_NODE, post_profile_img, {
                     CARD_NAME_NODE: {"recognition": {"param": {"expected": patterns_card}}}
-                }) or self._detail_frame_matches_target_portrait(
-                    post_profile_img, templates, config, face_files=face_files
+                }) or self._verify_detail_portrait_against_peers(
+                    post_profile_img, templates, confusable_peers, config, None,
+                    face_files=face_files, catalog=catalog, require_peers=False,
+                    cached_list_competitors=get_competitors,
                 ):
                     verified_frame = post_profile_img
 
         if same_name_peers:
-            if verified_frame is None or not self._verify_detail_same_name_portrait(
-                verified_frame, templates, same_name_peers, get_competitors or (lambda: ()), config, report,
-                face_files=face_files, catalog=catalog,
+            if verified_frame is None or not self._verify_detail_portrait_against_peers(
+                verified_frame, templates, same_name_peers, config, report,
+                face_files=face_files, catalog=catalog, require_peers=True,
             ):
                 if report.status != "unverified_identity":
                     report.status = "unverified_identity"
@@ -984,7 +970,7 @@ class SkillServantSelector:
 
     def _select_and_verify(
         self, servant, unique_hit, is_current, config, report,
-        *, templates=(), same_name_peers=(), get_competitors=None, face_files=(), catalog=None,
+        *, templates=(), same_name_peers=(), confusable_peers=(), get_competitors=None, face_files=(), catalog=None,
     ):
         if is_current:
             ok = self._run_step(
@@ -997,8 +983,8 @@ class SkillServantSelector:
                 return False
             if not self._verify_identity(
                 servant, config, report,
-                templates=templates, same_name_peers=same_name_peers, get_competitors=get_competitors,
-                face_files=face_files, catalog=catalog,
+                templates=templates, same_name_peers=same_name_peers, confusable_peers=confusable_peers,
+                get_competitors=get_competitors, face_files=face_files, catalog=catalog,
             ):
                 return False
             report.status = "already_selected"
@@ -1021,8 +1007,8 @@ class SkillServantSelector:
         report.candidate_clicks += 1
         if not self._verify_identity(
             servant, config, report,
-            templates=templates, same_name_peers=same_name_peers, get_competitors=get_competitors,
-            face_files=face_files, catalog=catalog,
+            templates=templates, same_name_peers=same_name_peers, confusable_peers=confusable_peers,
+            get_competitors=get_competitors, face_files=face_files, catalog=catalog,
         ):
             return False
         report.status = "selected"
@@ -1490,8 +1476,8 @@ class SkillServantSelector:
                 return self._finish(report, started_at)
             self._select_and_verify(
                 servant, target, target_is_current, config, report,
-                templates=templates, same_name_peers=same_name_peers, get_competitors=get_competitors,
-                face_files=face_files, catalog=catalog,
+                templates=templates, same_name_peers=same_name_peers, confusable_peers=confusable_peers,
+                get_competitors=get_competitors, face_files=face_files, catalog=catalog,
             )
             return self._finish(report, started_at)
 

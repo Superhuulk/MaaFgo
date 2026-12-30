@@ -406,8 +406,8 @@ class SkillSelectActionTests(unittest.TestCase):
 
         # Card name unreadable, profile fallback succeeds -> verified via profile_name.
         selector3, state3, _ = self._make_selector(
-            [page, page, page, page, page, page, page, page],
-            detail_frames={6},
+            [page, page, page, page, page, page, page, page, page],
+            detail_frames={6, 8},
             card_name_ok=False,
             profile_name_ok=True,
         )

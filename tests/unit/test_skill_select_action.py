@@ -1218,9 +1218,16 @@ class SkillSelectActionTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 si.load_servant_lookalikes(str(bad_schema))
 
-            valid_empty = Path(tmp) / "valid.json"
-            valid_empty.write_text('{"schema": 1, "lookalikes": {}}', encoding="utf-8")
-            self.assertEqual(si.load_servant_lookalikes(str(valid_empty)), {})
+            empty_index = Path(tmp) / "empty.json"
+            empty_index.write_text('{"schema": 1, "lookalikes": {}}', encoding="utf-8")
+            with self.assertRaises(ValueError):
+                si.load_servant_lookalikes(str(empty_index))
+
+            valid_index = Path(tmp) / "valid.json"
+            valid_index.write_text('{"schema": 1, "lookalikes": {"604300": ["604500"]}}', encoding="utf-8")
+            loaded = si.load_servant_lookalikes(str(valid_index))
+            self.assertEqual(loaded, {"604300": ["604500"]})
+            self.assertNotIn("2300100", loaded)
 
             # Missing index during run_selection must fail fast with 0 screenshots and 0 clicks.
             page = _make_list_page([(100, 200, self.target_img)])

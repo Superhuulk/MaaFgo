@@ -175,9 +175,14 @@ def load_servant_lookalikes(path=None):
         raise ValueError(
             f"近似头像索引文件无法解析: {target} ({exc})"
         ) from exc
-    if not isinstance(data, dict) or data.get("schema") != 1 or not isinstance(data.get("lookalikes"), dict):
+    if (
+        not isinstance(data, dict)
+        or data.get("schema") != 1
+        or not isinstance(data.get("lookalikes"), dict)
+        or not data["lookalikes"]
+    ):
         raise ValueError(
-            f"近似头像索引结构无效: {target}（请运行 tools/generate_servant_lookalikes.py --check 校验）"
+            f"近似头像索引结构无效或为空: {target}（请运行 tools/generate_servant_lookalikes.py --check 校验）"
         )
     lookalikes = data["lookalikes"]
     for sid, peers in lookalikes.items():

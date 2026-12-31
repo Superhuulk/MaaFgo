@@ -150,10 +150,15 @@ class SkillSelectPipelineTests(unittest.TestCase):
         return visited
 
     def test_case8_structural_zero_consumption_graph_closure(self):
-        roots = ["技能选人-入口", *ALLOWED_NODE_NAMES]
+        roots = ["技能选人-入口", "技能强化核验-入口", "技能等级查询-入口", *ALLOWED_NODE_NAMES]
         reachable = self._reachable_closure(roots)
         self.assertIn("技能选人-完成", reachable)
-        self.assertIn("技能选人-失败停止", reachable)
+        self.assertIn("技能强化核验-通过", reachable)
+        self.assertIn("技能等级查询-完成", reachable)
+        self.assertIn("技能选人-返回选人列表", reachable)
+        self.assertEqual(self.skill_nodes["技能选人-入口"].get("on_error"), [])
+        self.assertEqual(self.skill_nodes["技能强化核验-入口"].get("on_error"), [])
+        self.assertEqual(self.skill_nodes["技能等级查询-入口"].get("on_error"), [])
 
         for name in sorted(reachable):
             self.assertIn(name, self.all_base, f"Dangling node reference: {name}")
@@ -505,6 +510,23 @@ class SkillSelectPipelineTests(unittest.TestCase):
             ).wait()
             _ = action
             self.assertFalse(job.succeeded)
+            self.assertEqual(controller.inputs, [])
+
+            # F1 entry and F2 query entry must also propagate business failure natively as job.succeeded == False.
+            sel_action = cli.sa.VerifySkillServantSelection()
+            self.assertTrue(resource.register_custom_action("verify_skill_servant_selection", sel_action))
+            job_f1 = tasker.post_task("技能选人-入口", {"技能选人-入口": {"attach": {"servant_id": ""}}}).wait()
+            _ = sel_action
+            self.assertFalse(job_f1.succeeded)
+
+            qry_action = cli.sa.QuerySkillServantLevels()
+            self.assertTrue(resource.register_custom_action("query_skill_servant_levels", qry_action))
+            job_q = tasker.post_task(
+                "自动强化从者技能",
+                cli._build_f2_query_official_override("0", max_pages=3),
+            ).wait()
+            _ = qry_action
+            self.assertFalse(job_q.succeeded)
             self.assertEqual(controller.inputs, [])
         finally:
             tasker.post_stop().wait()

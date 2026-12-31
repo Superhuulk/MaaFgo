@@ -318,6 +318,55 @@ def _run_live_f2_precheck(tasker: Tasker, resource: Resource, override: dict):
     }
 
 
+def _build_f2_query_official_override(servant_id: str, max_pages: int):
+    """Build production query pipeline_override strictly from official option definitions (only servant_id)."""
+    from copy import deepcopy
+    spec_opts = json.loads((ROOT / "assets/options/从者技能强化-指定目标.json").read_text(encoding="utf-8"))["option"]
+    mode_case = next(c for c in spec_opts["从者技能强化-目标模式"]["cases"] if c["name"] == "by_id_query")
+    override = deepcopy(mode_case["pipeline_override"])
+    override["技能等级查询-入口"] = {
+        "attach": {
+            "servant_id": int(servant_id) if str(servant_id).isdigit() else servant_id,
+            "allow_reselect_from_detail": True,
+            "apply_filter": False,
+            "reset_to_top": True,
+            "verify_cross_page_duplicates": True,
+            "max_pages": max_pages,
+        }
+    }
+    return override
+
+
+def _run_live_f2_query(tasker: Tasker, resource: Resource, override: dict):
+    holder = {}
+
+    class LiveF2QueryAction(maa.custom_action.CustomAction):
+        def run(self, context, argv):
+            node = context.get_node_data(argv.node_name) or {}
+            attach = node.get("attach") or {}
+            querier = sa.SkillLevelQuerier(context.clone())
+            report = querier.run_query(attach)
+            holder["report"] = report
+            return maa.custom_action.CustomAction.RunResult(success=report.succeeded)
+
+    live_action = LiveF2QueryAction()
+    if not resource.register_custom_action("query_skill_servant_levels", live_action):
+        raise RuntimeError("注册 F2 技能等级查询回调失败")
+    job = tasker.post_task("自动强化从者技能", override).wait()
+    _ = live_action
+    report = holder.get("report")
+    if report is None:
+        raise RuntimeError("F2 技能等级查询回调未产生业务报告，拒绝判定成功")
+    business_succeeded = bool(report.succeeded and report.identity_verified and report.levels_verified)
+    return {
+        "mode": "f2_query",
+        "framework_job_succeeded": bool(job.succeeded),
+        "business_succeeded": business_succeeded,
+        "selector_screenshots": report.screenshots,
+        "report": asdict(report),
+    }
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--dry-check", action="store_true")
@@ -325,8 +374,9 @@ def main():
     parser.add_argument("--probe-only", action="store_true")
     parser.add_argument("--run", action="store_true")
     parser.add_argument("--f2-precheck", action="store_true")
+    parser.add_argument("--f2-query", action="store_true")
     parser.add_argument(
-        "--confirm-live", action="store_true", help="required for --probe-only, --run, and --f2-precheck live ADB access"
+        "--confirm-live", action="store_true", help="required for --probe-only, --run, --f2-precheck, and --f2-query live ADB access"
     )
     parser.add_argument("--address", default=None)
     parser.add_argument("--servant-id", default=None)
@@ -346,18 +396,18 @@ def main():
         devs = Toolkit.find_adb_devices()
         print(json.dumps([{"name": d.name, "address": d.address, "adb_path": str(d.adb_path)} for d in devs], ensure_ascii=False))
         return
-    if not (args.probe_only or args.run or args.f2_precheck):
-        parser.error("请指定 --dry-check / --list-devices / --probe-only / --run / --f2-precheck 之一")
+    if not (args.probe_only or args.run or args.f2_precheck or args.f2_query):
+        parser.error("请指定 --dry-check / --list-devices / --probe-only / --run / --f2-precheck / --f2-query 之一")
     if not args.confirm_live:
         parser.error("实机访问必须显式传入 --confirm-live")
-    if args.run or args.f2_precheck:
+    if args.run or args.f2_precheck or args.f2_query:
         if not args.servant_id:
-            parser.error("--run / --f2-precheck 需要 --servant-id")
+            parser.error("--run / --f2-precheck / --f2-query 需要 --servant-id")
         if args.f2_precheck and (not args.expected_levels or not args.target_levels):
             parser.error("--f2-precheck 需要 --expected-levels 与 --target-levels")
         if not _is_layout_calibrated():
             print(json.dumps({
-                "mode": "f2_precheck" if args.f2_precheck else "run",
+                "mode": "f2_precheck" if args.f2_precheck else ("f2_query" if args.f2_query else "run"),
                 "framework_job_succeeded": False,
                 "business_succeeded": False,
                 "reason": "国服技能选人列表与顶部特征尚未标定（layout_calibrated=false），禁止直接运行实机选人；请先使用 --probe-only 采集并标定。",
@@ -378,6 +428,9 @@ def main():
                 args.servant_id, args.expected_levels, args.target_levels, args.max_pages, args.allow_all_ten
             )
             out = _run_live_f2_precheck(tasker, resource, override)
+        elif args.f2_query:
+            override = _build_f2_query_official_override(args.servant_id, args.max_pages)
+            out = _run_live_f2_query(tasker, resource, override)
         else:
             attach = {
                 "servant_id": args.servant_id,
@@ -388,7 +441,7 @@ def main():
             }
             out = _run_live_selection(tasker, resource, attach)
         print(json.dumps(out, ensure_ascii=False, indent=2))
-        if not out.get("business_succeeded"):
+        if not (out.get("business_succeeded") and out.get("framework_job_succeeded")):
             sys.exit(2)
     finally:
         tasker.post_stop().wait()

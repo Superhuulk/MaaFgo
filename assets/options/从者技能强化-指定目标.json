@@ -3,12 +3,27 @@
         "从者技能强化-目标模式": {
             "type": "select",
             "label": "目标从者方式",
-            "description": "默认沿用当前界面已选从者；选择指定从者模式时仅执行 F2 消费前核验（选人、身份核验与三槽起点比对），不消耗素材或 QP。",
+            "description": "默认沿用当前界面已选从者；选择指定从者查询模式时仅切换并读取三槽技能等级；选择消费前核验模式时另核对起点与目标，均不消耗素材或 QP。",
             "default": "current",
             "cases": [
                 {
                     "name": "current",
                     "label": "当前界面已选从者"
+                },
+                {
+                    "name": "by_id_query",
+                    "label": "指定从者（仅查询三技能等级，不强化、不扣料）",
+                    "option": [
+                        "从者技能强化-目标从者ID"
+                    ],
+                    "pipeline_override": {
+                        "自动强化从者技能": {
+                            "next": [
+                                "技能等级查询-入口"
+                            ],
+                            "on_error": []
+                        }
+                    }
                 },
                 {
                     "name": "by_id_verify",
@@ -46,6 +61,11 @@
             ],
             "pipeline_override": {
                 "技能强化核验-入口": {
+                    "attach": {
+                        "servant_id": "{target_servant_id}"
+                    }
+                },
+                "技能等级查询-入口": {
                     "attach": {
                         "servant_id": "{target_servant_id}"
                     }

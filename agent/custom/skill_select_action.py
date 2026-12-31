@@ -45,6 +45,7 @@ from servant_identity import (
 # Structural allowlist of node prefixes permitted for F1 execution.
 # None of these nodes lead to skill upgrade, confirmation, material selection, or QP consumption.
 ALLOWED_NODE_NAMES = frozenset({
+    "技能选人-返回选人列表",
     "技能选人-列表回顶",
     "技能选人-列表下滑",
     "技能选人-列表上滑",
@@ -201,6 +202,7 @@ class SkillSelectConfig:
     min_score_margin: float = 0.05
     list_roi: tuple[int, int, int, int] = DEFAULT_SERVANT_LIST_ROI
     detail_portrait_roi: tuple[int, int, int, int] = DEFAULT_DETAIL_PORTRAIT_ROI
+    allow_reselect_from_detail: bool = False
 
 
 @dataclass
@@ -227,6 +229,7 @@ class SelectionReport:
     screenshots: int = 0
     pages_scanned: int = 0
     swipes: int = 0
+    reselect_clicks: int = 0
     candidate_clicks: int = 0
     candidates_seen: list[CandidateRecord] = field(default_factory=list)
     identity_verified: bool = False
@@ -330,6 +333,7 @@ def parse_skill_select_config(attach, *, list_roi=None, detail_portrait_roi=None
         min_score_margin=float(attach.get("min_score_margin", 0.05)),
         list_roi=roi_tuple,
         detail_portrait_roi=d_roi_tuple,
+        allow_reselect_from_detail=_parse_bool(attach.get("allow_reselect_from_detail"), False),
     )
 
 
@@ -538,9 +542,34 @@ class SkillServantSelector:
                 report.status, report.reason = "stopped", "任务已取消"
                 return None
             if self._is_skill_detail(image):
-                report.status = "wrong_page"
-                report.reason = "当前处于技能详情页而非选人列表；F1 要求从主动技能选人列表开始，不自动沿用当前从者"
-                return None
+                if not config.allow_reselect_from_detail:
+                    report.status = "wrong_page"
+                    report.reason = "当前处于技能详情页而非选人列表；F1 要求从主动技能选人列表开始，不自动沿用当前从者"
+                    return None
+                # F2: execute at most one switch back to servant list, then re-verify list page.
+                ok = self._run_step(
+                    "技能选人-返回选人列表",
+                    "技能选人-返回选人列表完成",
+                    reset=("技能选人-返回选人列表执行",),
+                )
+                report.reselect_clicks += 1
+                if self._stopping():
+                    report.status, report.reason = "stopped", "任务已取消"
+                    return None
+                if not ok:
+                    report.status = "wrong_page"
+                    report.reason = "从技能详情页点击「重新选择从者」后未能确认返回选人列表，已停止"
+                    return None
+                list_img = self._shot()
+                if list_img is None or self._stopping():
+                    report.status = "stopped" if self._stopping() else "error"
+                    report.reason = "任务已取消" if self._stopping() else "返回选人列表后截图失败"
+                    return None
+                if not self._is_skill_list(list_img):
+                    report.status = "wrong_page"
+                    report.reason = "返回选人列表后复核未确认位于主动技能选人列表，已停止"
+                    return None
+                return list_img
             if self._stopping():
                 report.status, report.reason = "stopped", "任务已取消"
                 return None
@@ -1551,6 +1580,7 @@ class SkillUpgradePrecheckReport:
     ready_for_consumption: bool = False
     selection_status: str = ""
     screenshots: int = 0
+    reselect_clicks: int = 0
     candidate_clicks: int = 0
     elapsed_ms: float = 0.0
     model_calls: int = 0
@@ -1695,12 +1725,15 @@ class SkillUpgradePrechecker:
                 face_dir=self._face_dir,
                 face_base_dir=self._face_base_dir,
             )
-            sel_report = selector.run_selection(attach)
+            sel_attach = dict(attach or {})
+            sel_attach.setdefault("allow_reselect_from_detail", True)
+            sel_report = selector.run_selection(sel_attach)
             report.servant_name = sel_report.servant_name
             report.selection_status = sel_report.status
             report.identity_verified = sel_report.identity_verified
             report.identity_source = sel_report.identity_source
             report.screenshots = sel_report.screenshots
+            report.reselect_clicks = sel_report.reselect_clicks
             report.candidate_clicks = sel_report.candidate_clicks
             if not sel_report.succeeded or not sel_report.identity_verified:
                 report.status = sel_report.status
@@ -1790,7 +1823,150 @@ class VerifySkillUpgradePrecheck(CustomAction):
             f"[技能核验] status={report.status} id={report.servant_id} "
             f"exp={report.expected_levels} act={report.actual_levels} tgt={report.target_levels} "
             f"upgrades={report.planned_upgrades} id_ok={report.identity_verified} lvl_ok={report.levels_verified} "
-            f"ready={report.ready_for_consumption} shots={report.screenshots} clicks={report.candidate_clicks} "
+            f"ready={report.ready_for_consumption} shots={report.screenshots} reselect={report.reselect_clicks} "
+            f"clicks={report.candidate_clicks} total={report.elapsed_ms}ms "
+            f"model={report.model_calls} uploads={report.image_uploads} reason={report.reason}"
+        )
+        return CustomAction.RunResult(success=report.succeeded)
+
+
+@dataclass
+class SkillLevelQueryReport:
+    status: str
+    reason: str
+    servant_id: str = ""
+    servant_name: str = ""
+    slot_states: tuple[str, ...] = ()
+    actual_levels: tuple[int | str | None, ...] = ()
+    raw_level_texts: tuple[str, ...] = ()
+    identity_verified: bool = False
+    identity_source: str | None = None
+    levels_verified: bool = False
+    selection_status: str = ""
+    screenshots: int = 0
+    reselect_clicks: int = 0
+    candidate_clicks: int = 0
+    elapsed_ms: float = 0.0
+    model_calls: int = 0
+    image_uploads: int = 0
+
+    @property
+    def succeeded(self):
+        return bool(self.status == "queried" and self.identity_verified and self.levels_verified)
+
+
+class SkillLevelQuerier:
+    """F2 read-only skill-level query: requires only servant_id (no expected/target levels)."""
+
+    def __init__(self, context, controller=None, *, catalog=None, face_dir=None, face_base_dir=None):
+        self._context = context
+        self._controller = controller if controller is not None else context.tasker.controller
+        self._catalog = catalog
+        self._face_dir = face_dir
+        self._face_base_dir = face_base_dir
+
+    def run_query(self, attach) -> SkillLevelQueryReport:
+        started_at = time.perf_counter()
+        report = SkillLevelQueryReport(status="error", reason="未开始")
+        try:
+            raw_id = (attach or {}).get("servant_id")
+            sid = str(raw_id or "").strip()
+            if not sid or not sid.isdigit() or len(sid) < 4 or int(sid) <= 0:
+                report.status = "invalid_target"
+                report.reason = f"servant_id 必须为明确的从者内部数字 ID（禁止 0 或占位值），当前为 {raw_id!r}"
+                report.elapsed_ms = round((time.perf_counter() - started_at) * 1000.0, 3)
+                return report
+            report.servant_id = sid
+
+            selector = SkillServantSelector(
+                self._context,
+                controller=self._controller,
+                catalog=self._catalog,
+                face_dir=self._face_dir,
+                face_base_dir=self._face_base_dir,
+            )
+            sel_attach = dict(attach or {})
+            sel_attach["servant_id"] = sid
+            sel_attach.setdefault("allow_reselect_from_detail", True)
+            sel_report = selector.run_selection(sel_attach)
+            report.servant_name = sel_report.servant_name
+            report.selection_status = sel_report.status
+            report.identity_verified = sel_report.identity_verified
+            report.identity_source = sel_report.identity_source
+            report.screenshots = sel_report.screenshots
+            report.reselect_clicks = sel_report.reselect_clicks
+            report.candidate_clicks = sel_report.candidate_clicks
+            if not sel_report.succeeded or not sel_report.identity_verified:
+                report.status = sel_report.status
+                report.reason = sel_report.reason
+                report.elapsed_ms = round((time.perf_counter() - started_at) * 1000.0, 3)
+                return report
+
+            detail_img = selector.verified_detail_image
+            if selector._stopping():
+                report.status, report.reason = "stopped", "任务已取消"
+                report.elapsed_ms = round((time.perf_counter() - started_at) * 1000.0, 3)
+                return report
+            if detail_img is None:
+                report.status = "unverified_levels"
+                report.reason = "缺少已核验身份的详情帧，无法在同一帧读取三槽技能等级"
+                report.elapsed_ms = round((time.perf_counter() - started_at) * 1000.0, 3)
+                return report
+
+            slot_states, actual_nums, raws = read_skill_slots_readonly(
+                self._context, detail_img, sx=selector.sx, sy=selector.sy, stop_check=selector._stopping
+            )
+            report.slot_states = slot_states
+            report.raw_level_texts = raws
+            if selector._stopping():
+                report.status, report.reason = "stopped", "任务已取消"
+                report.elapsed_ms = round((time.perf_counter() - started_at) * 1000.0, 3)
+                return report
+
+            resolved = []
+            for slot_idx, (state, num) in enumerate(zip(slot_states, actual_nums), 1):
+                if state == "level" and num is not None:
+                    resolved.append(num)
+                elif state == "locked":
+                    resolved.append("locked")
+                else:
+                    report.actual_levels = tuple(resolved + [None] * (3 - len(resolved)))
+                    report.status = "unverified_levels"
+                    report.reason = f"技能{slot_idx}未能可信读取等级或未解锁状态（状态={state}），已标记未核实"
+                    report.elapsed_ms = round((time.perf_counter() - started_at) * 1000.0, 3)
+                    return report
+
+            report.actual_levels = tuple(resolved)
+            report.levels_verified = True
+            report.status = "queried"
+            levels_str = "/".join("未解锁" if v == "locked" else str(v) for v in resolved)
+            report.reason = (
+                f"已查询 {report.servant_name}({report.servant_id}) 三技能等级：{levels_str}（零强化、零消耗，停留在详情页）"
+            )
+            report.elapsed_ms = round((time.perf_counter() - started_at) * 1000.0, 3)
+            return report
+        except Exception as exc:
+            report.status = "error"
+            report.reason = f"F2 技能等级查询未预期异常: {exc}"
+            mfaalog.error(f"[技能查询] {report.reason}\n{traceback.format_exc()}")
+            report.elapsed_ms = round((time.perf_counter() - started_at) * 1000.0, 3)
+            return report
+
+
+@AgentServer.custom_action("query_skill_servant_levels")
+class QuerySkillServantLevels(CustomAction):
+    """CustomAction wrapper for the F2 read-only 3-slot skill level query (zero consumption)."""
+
+    def run(self, context: Context, argv: CustomAction.RunArg) -> CustomAction.RunResult:
+        node = context.get_node_data(argv.node_name) or {}
+        attach = node.get("attach") or {}
+        querier = SkillLevelQuerier(context.clone())
+        report = querier.run_query(attach)
+        mfaalog.info(
+            f"[技能查询] status={report.status} id={report.servant_id} name={report.servant_name} "
+            f"levels={report.actual_levels} states={report.slot_states} "
+            f"id_ok={report.identity_verified}({report.identity_source}) lvl_ok={report.levels_verified} "
+            f"shots={report.screenshots} reselect={report.reselect_clicks} clicks={report.candidate_clicks} "
             f"total={report.elapsed_ms}ms model={report.model_calls} uploads={report.image_uploads} "
             f"reason={report.reason}"
         )

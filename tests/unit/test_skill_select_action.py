@@ -1318,6 +1318,222 @@ class SkillSelectActionTests(unittest.TestCase):
         )
         self.assertEqual(bad_err, "unknown_option")
 
+        # F2 by_id_query: preview requires ONLY servant_id (no expected start levels or target levels).
+        mode_opt, err_mode = maafgo_mcp._offline(
+            "inspect",
+            {"instanceId": "offline", "catalog": {"task": "技能升级", "option": "从者技能强化-目标模式"}},
+            "tok",
+        )
+        self.assertIsNone(err_mode)
+        by_case = {item["name"]: item for item in mode_opt["items"]}
+        self.assertIn("by_id_query", by_case)
+        self.assertEqual(by_case["by_id_query"]["options"], ["从者技能强化-目标从者ID"])
+
+        q_preview, q_err = maafgo_mcp._offline(
+            "preview",
+            {
+                "instanceId": "offline",
+                "tasks": [
+                    {
+                        "name": "技能升级",
+                        "options": {
+                            "从者技能强化-目标模式": "by_id_query",
+                            "从者技能强化-目标从者ID": 800100,
+                        },
+                    }
+                ],
+            },
+            "tok",
+        )
+        self.assertIsNone(q_err)
+        self.assertEqual(q_preview["mode"], "offline")
+        self.assertEqual(len(q_preview["draft"]), 1)
+
+    def test_f2_query_only_and_reselect_from_detail_page(self):
+        from types import SimpleNamespace
+        from unittest.mock import MagicMock
+        sa = ssa
+
+        def _hit_result(text=None):
+            items = [SimpleNamespace(text=text)] if text is not None else []
+            return SimpleNamespace(
+                hit=True,
+                box=SimpleNamespace(x=0, y=0, w=10, h=10),
+                best_result=SimpleNamespace(text=text or ""),
+                filtered_results=items,
+                all_results=items,
+            )
+        # 1. Start from skill list -> query 3 slots with ONLY servant_id (zero reselect clicks).
+        list_page = _make_list_page([(100, 200, self.target_img)])
+        detail_new = _make_list_page([(100, 200, self.target_img)], bg_shift=60)
+        # Frames: [0]=entry list, [1]=top check/p0, [2..4]=bottom confirm, [5]=confirm, [6]=new detail
+        selector_frames = [list_page] * 6 + [detail_new]
+        ctx_list = MagicMock()
+        ctx_list.tasker.stopping = False
+        idx_l = {"i": 0}
+
+        def next_frame_l():
+            cur = selector_frames[min(idx_l["i"], len(selector_frames) - 1)]
+            idx_l["i"] += 1
+            return cur
+
+        ctrl_l = MagicMock()
+        ctrl_l.post_screencap.side_effect = lambda: SimpleNamespace(wait=lambda: SimpleNamespace(get=next_frame_l))
+        ctx_list.get_node_data.side_effect = lambda n: {
+            sa.LIST_READY_NODE: {"attach": {"list_roi": [82, 171, 935, 549], "layout_calibrated": True}},
+            sa.LIST_TOP_NODE: {"enabled": True, "recognition": {"type": "ColorMatch", "param": {"roi": [1, 1, 1, 1]}}},
+            sa.DETAIL_READY_NODE: {"attach": {"detail_portrait_roi": [40, 120, 335, 480], "layout_calibrated": True}},
+        }.get(n, {})
+
+        def run_reco_l(name, img, pipeline_override=None):
+            frame_idx = max(0, idx_l["i"] - 1)
+            if name == sa.WRONG_PAGE_NODE:
+                return None
+            if name == sa.LIST_READY_NODE:
+                return _hit_result() if frame_idx < 6 else None
+            if name == sa.LIST_TOP_NODE:
+                return _hit_result() if frame_idx <= 1 else None
+            if name == sa.DETAIL_READY_NODE:
+                return _hit_result() if frame_idx >= 6 else None
+            if name == sa.SERVANT_COUNT_NODE:
+                return _hit_result() if frame_idx < 6 else None
+            if name == sa.CARD_NAME_NODE:
+                return _hit_result("ＢＢ") if frame_idx >= 6 else None
+            return None
+
+        ctx_list.run_recognition.side_effect = run_reco_l
+        slot_texts = ["等级 8/10", "等级 2/10", "-"]
+        slot_call = {"k": 0}
+
+        def direct_ocr_l(rec_type, param, img):
+            txt = slot_texts[slot_call["k"] % 3]
+            slot_call["k"] += 1
+            return _hit_result(txt)
+
+        ctx_list.run_recognition_direct.side_effect = direct_ocr_l
+        ctx_list.run_task.side_effect = lambda entry, pipeline_override=None: SimpleNamespace(
+            status=SimpleNamespace(succeeded=True),
+            nodes=[SimpleNamespace(name={
+                "技能选人-列表回顶": "技能选人-列表回顶完成",
+                "技能选人-列表下滑": "技能选人-列表下滑执行",
+                "技能选人-点击候选": "技能选人-点击候选执行",
+                "搓丸子网络-等待恢复": "搓丸子网络-界面无通信弹窗",
+            }.get(entry, entry), completed=True)]
+        )
+        ctx_list.get_hit_count.return_value = 0
+        ctx_list.clone.return_value = ctx_list
+
+        querier = sa.SkillLevelQuerier(ctx_list, controller=ctrl_l, catalog=self.catalog,
+                                       face_dir=str(self.face_dir), face_base_dir=str(self.face_dir))
+        with patch("skill_select_action.time.sleep"):
+            rep = querier.run_query({"servant_id": "2300100"})
+        self.assertTrue(rep.succeeded, rep.reason)
+        self.assertEqual(rep.status, "queried")
+        self.assertEqual(rep.actual_levels, (8, 2, "locked"))
+        self.assertEqual(rep.reselect_clicks, 0)
+        self.assertEqual(rep.candidate_clicks, 1)
+
+        # 2. Start from ANOTHER servant's detail page -> must click return ONCE, re-verify list,
+        #    select target, and read levels from the NEW detail frame (never stale detail frame).
+        stale_detail = _make_list_page([], bg_shift=15)
+        frames_d = [stale_detail, list_page, list_page, list_page, list_page, list_page, list_page, detail_new]
+        ctx_d = MagicMock()
+        ctx_d.tasker.stopping = False
+        idx_d = {"i": 0}
+        reselect_calls = []
+
+        def next_frame_d():
+            cur = frames_d[min(idx_d["i"], len(frames_d) - 1)]
+            idx_d["i"] += 1
+            return cur
+
+        ctrl_d = MagicMock()
+        ctrl_d.post_screencap.side_effect = lambda: SimpleNamespace(wait=lambda: SimpleNamespace(get=next_frame_d))
+        ctx_d.get_node_data.side_effect = ctx_list.get_node_data.side_effect
+
+        def run_reco_d(name, img, pipeline_override=None):
+            frame_idx = max(0, idx_d["i"] - 1)
+            if name == sa.WRONG_PAGE_NODE:
+                return None
+            if name == sa.DETAIL_READY_NODE:
+                return _hit_result() if frame_idx in (0, 7) else None
+            if name == sa.LIST_READY_NODE:
+                return _hit_result() if 1 <= frame_idx <= 6 else None
+            if name == sa.SERVANT_COUNT_NODE:
+                return _hit_result() if 1 <= frame_idx <= 6 else None
+            if name == sa.LIST_TOP_NODE:
+                return _hit_result() if frame_idx <= 2 else None
+            if name == sa.CARD_NAME_NODE:
+                return _hit_result("ＢＢ") if frame_idx == 7 else None
+            return None
+
+        ctx_d.run_recognition.side_effect = run_reco_d
+        # Return different levels if stale_detail were ever read!
+        def direct_ocr_d(rec_type, param, img):
+            if np.array_equal(img, stale_detail):
+                return _hit_result("等级 1/10")
+            txt = ["等级 6/10", "等级 9/10", "等级 10/10"][slot_call["k"] % 3]
+            slot_call["k"] += 1
+            return _hit_result(txt)
+
+        slot_call["k"] = 0
+        ctx_d.run_recognition_direct.side_effect = direct_ocr_d
+
+        def run_task_d(entry, pipeline_override=None):
+            if entry == "技能选人-返回选人列表":
+                reselect_calls.append(entry)
+                return SimpleNamespace(
+                    status=SimpleNamespace(succeeded=True),
+                    nodes=[SimpleNamespace(name="技能选人-返回选人列表完成", completed=True)],
+                )
+            return SimpleNamespace(
+                status=SimpleNamespace(succeeded=True),
+                nodes=[SimpleNamespace(name={
+                    "技能选人-列表回顶": "技能选人-列表回顶完成",
+                    "技能选人-列表下滑": "技能选人-列表下滑执行",
+                    "技能选人-点击候选": "技能选人-点击候选执行",
+                    "搓丸子网络-等待恢复": "搓丸子网络-界面无通信弹窗",
+                }.get(entry, entry), completed=True)],
+            )
+
+        ctx_d.run_task.side_effect = run_task_d
+        ctx_d.get_hit_count.return_value = 0
+        ctx_d.clone.return_value = ctx_d
+
+        querier_d = sa.SkillLevelQuerier(ctx_d, controller=ctrl_d, catalog=self.catalog,
+                                         face_dir=str(self.face_dir), face_base_dir=str(self.face_dir))
+        with patch("skill_select_action.time.sleep"):
+            rep_d = querier_d.run_query({"servant_id": "2300100"})
+        self.assertTrue(rep_d.succeeded, rep_d.reason)
+        self.assertEqual(rep_d.reselect_clicks, 1)
+        self.assertEqual(len(reselect_calls), 1)
+        self.assertEqual(rep_d.actual_levels, (6, 9, 10))
+
+        # 3. Switch from detail page fails to reach list -> fail closed wrong_page, 0 candidate clicks.
+        ctx_fail = MagicMock()
+        ctx_fail.tasker.stopping = False
+        ctrl_fail = MagicMock()
+        ctrl_fail.post_screencap.side_effect = lambda: SimpleNamespace(wait=lambda: SimpleNamespace(get=lambda: stale_detail))
+        ctx_fail.get_node_data.side_effect = ctx_list.get_node_data.side_effect
+        ctx_fail.run_recognition.side_effect = lambda name, img, pipeline_override=None: _hit_result() if name == sa.DETAIL_READY_NODE else None
+        ctx_fail.run_task.return_value = SimpleNamespace(status=SimpleNamespace(succeeded=False), nodes=[])
+        ctx_fail.get_hit_count.return_value = 0
+        ctx_fail.clone.return_value = ctx_fail
+        querier_fail = sa.SkillLevelQuerier(ctx_fail, controller=ctrl_fail, catalog=self.catalog,
+                                            face_dir=str(self.face_dir), face_base_dir=str(self.face_dir))
+        with patch("skill_select_action.time.sleep"):
+            rep_fail = querier_fail.run_query({"servant_id": "2300100"})
+        self.assertFalse(rep_fail.succeeded)
+        self.assertEqual(rep_fail.status, "wrong_page")
+        self.assertEqual(rep_fail.reselect_clicks, 1)
+        self.assertEqual(rep_fail.candidate_clicks, 0)
+
+        # 4. Placeholder servant_id=0 rejected before any screenshot.
+        rep_zero = querier_fail.run_query({"servant_id": 0})
+        self.assertFalse(rep_zero.succeeded)
+        self.assertEqual(rep_zero.status, "invalid_target")
+        self.assertEqual(rep_zero.screenshots, 0)
+
     def test_coarse_to_fine_masked_matches_exact_full_res_on_real_portraits(self):
         base_dir = si.resolve_resource_subdir("base", "servant_face")
         cn_dir = si.resolve_resource_subdir("cn", "servant_face")

@@ -16,9 +16,7 @@
     "next": [
       "技能选人-完成"
     ],
-    "on_error": [
-      "技能选人-失败停止"
-    ],
+    "on_error": [],
     "doc": "F1 实验入口：仅在主动技能强化选人列表中定位、选择并核验指定从者身份。结构上不可达任何技能升级、确认、素材选择、投喂或 QP 消耗节点。"
   },
   "技能选人-完成": {
@@ -39,6 +37,7 @@
       "expected_skill_2": "unset",
       "expected_skill_3": "unset",
       "allow_all_ten": false,
+      "allow_reselect_from_detail": true,
       "apply_filter": false,
       "reset_to_top": true,
       "verify_cross_page_duplicates": true,
@@ -48,22 +47,38 @@
       "技能强化核验-通过"
     ],
     "on_error": [],
-    "doc": "F2 消费前核验入口：结合 F1 指定选人与三槽只读 OCR，核对目标从者 ID、预期三槽起点与目标等级计划。结构上不可达任何技能升级、确认、素材选择、投喂或 QP 消耗节点。"
+    "doc": "F2 消费前核验入口：结合 F1 指定选人与三槽只读 OCR，核对目标从者 ID、预期三槽起点与目标等级计划。支持从选人列表或详情页起步，结构上不可达任何技能升级、确认、素材选择、投喂或 QP 消耗节点。"
   },
   "技能强化核验-通过": {
     "on_error": [],
     "next": [],
     "doc": "F2 消费前核验通过终点（无动作、无出边、零强化、零消耗）。"
   },
-  "技能选人-失败停止": {
+  "技能等级查询-入口": {
     "action": {
-      "type": "StopTask"
+      "type": "Custom",
+      "param": {
+        "custom_action": "query_skill_servant_levels"
+      }
     },
+    "attach": {
+      "servant_id": "",
+      "allow_reselect_from_detail": true,
+      "apply_filter": false,
+      "reset_to_top": true,
+      "verify_cross_page_duplicates": true,
+      "max_pages": 12
+    },
+    "next": [
+      "技能等级查询-完成"
+    ],
+    "on_error": [],
+    "doc": "F2 仅查询三技能等级入口：仅需指定从者内部 ID，支持从选人列表或已选从者详情页切回列表再选人并读取三槽等级，无需预期起点或升级目标。结构上不可达任何技能升级、确认、素材选择、投喂或 QP 消耗节点。"
+  },
+  "技能等级查询-完成": {
     "on_error": [],
     "next": [],
-    "focus": {
-      "Node.Recognition.Starting": "技能选人验证未完成，已停止（零强化、零消耗）。请查看日志。"
-    }
+    "doc": "F2 仅查询三技能等级完成终点（停留在目标详情页，无动作、无出边、零强化、零消耗）。"
   },
   "技能选人-主动技能标题": {
     "on_error": [],
@@ -220,6 +235,56 @@
     ],
     "on_error": [],
     "timeout": 15000
+  },
+  "技能选人-返回选人列表": {
+    "next": [
+      "搓丸子网络-重试",
+      "搓丸子网络-重试耗尽",
+      "技能选人-误入其他页停止",
+      "技能选人-返回选人列表执行"
+    ],
+    "on_error": [],
+    "timeout": 10000,
+    "doc": "F2 从已选从者的主动技能详情页单次点击「重新选择从者」返回选人列表；仅执行一次点击，未进入列表即停止。"
+  },
+  "技能选人-返回选人列表执行": {
+    "recognition": {
+      "type": "And",
+      "param": {
+        "all_of": [
+          "技能选人-详情页就绪"
+        ]
+      }
+    },
+    "action": {
+      "type": "Click",
+      "param": {
+        "target": [185, 15, 125, 62]
+      }
+    },
+    "post_delay": 800,
+    "max_hit": 1,
+    "next": [
+      "搓丸子网络-重试",
+      "搓丸子网络-重试耗尽",
+      "技能选人-误入其他页停止",
+      "技能选人-返回选人列表完成"
+    ],
+    "on_error": [],
+    "timeout": 5000,
+    "doc": "复用官方「强化从者-重新选择从者」按钮区域 [179, 0, 140, 89]，单次点击切回主动技能选人列表。"
+  },
+  "技能选人-返回选人列表完成": {
+    "recognition": {
+      "type": "And",
+      "param": {
+        "all_of": [
+          "技能选人-选人列表就绪"
+        ]
+      }
+    },
+    "on_error": [],
+    "timeout": 5000
   },
   "技能选人-列表回顶执行": {
     "recognition": {

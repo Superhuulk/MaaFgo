@@ -414,6 +414,7 @@ class SkillServantSelector:
         return result if (result and result.hit) else None
 
     def _run_step(self, entry, terminal, *, reset=(), override=None):
+        self._last_step_nodes = []
         if entry not in ALLOWED_NODE_NAMES:
             raise RuntimeError(f"拒绝调用未列入 F1 白名单的节点: {entry}")
         if self._stopping():
@@ -422,6 +423,8 @@ class SkillServantSelector:
             self._context.clear_hit_count(name)
         retries_before = self._context.get_hit_count("搓丸子网络-重试")
         detail = self._context.run_task(entry, pipeline_override=override or {})
+        if detail is not None and getattr(detail, "nodes", None):
+            self._last_step_nodes = list(detail.nodes)
         if self._stopping() or self._context.get_hit_count(NETWORK_EXHAUSTED_NODE) > 0:
             return False
         # Any network retry inside an action step invalidates pre-verified coordinates or scan continuity.
@@ -430,7 +433,7 @@ class SkillServantSelector:
         return bool(
             detail is not None
             and detail.status.succeeded
-            and any(step.name == terminal and step.completed for step in detail.nodes)
+            and any(step.name == terminal and step.completed for step in self._last_step_nodes)
         )
 
     def _init_dirs(self):
@@ -552,7 +555,11 @@ class SkillServantSelector:
                     "技能选人-返回选人列表完成",
                     reset=("技能选人-返回选人列表执行",),
                 )
-                report.reselect_clicks += 1
+                if (
+                    any(step.name == "技能选人-返回选人列表执行" and step.completed for step in self._last_step_nodes)
+                    or self._context.get_hit_count("技能选人-返回选人列表执行") > 0
+                ):
+                    report.reselect_clicks += 1
                 if self._stopping():
                     report.status, report.reason = "stopped", "任务已取消"
                     return None
@@ -1924,19 +1931,24 @@ class SkillLevelQuerier:
                 return report
 
             resolved = []
+            unreadable_slots = []
             for slot_idx, (state, num) in enumerate(zip(slot_states, actual_nums), 1):
                 if state == "level" and num is not None:
                     resolved.append(num)
                 elif state == "locked":
                     resolved.append("locked")
                 else:
-                    report.actual_levels = tuple(resolved + [None] * (3 - len(resolved)))
-                    report.status = "unverified_levels"
-                    report.reason = f"技能{slot_idx}未能可信读取等级或未解锁状态（状态={state}），已标记未核实"
-                    report.elapsed_ms = round((time.perf_counter() - started_at) * 1000.0, 3)
-                    return report
+                    resolved.append(None)
+                    unreadable_slots.append((slot_idx, state))
 
             report.actual_levels = tuple(resolved)
+            if unreadable_slots:
+                desc = "、".join(f"技能{i}({st})" for i, st in unreadable_slots)
+                report.status = "unverified_levels"
+                report.reason = f"{desc}未能可信读取等级或未解锁状态，已标记未核实"
+                report.elapsed_ms = round((time.perf_counter() - started_at) * 1000.0, 3)
+                return report
+
             report.levels_verified = True
             report.status = "queried"
             levels_str = "/".join("未解锁" if v == "locked" else str(v) for v in resolved)
@@ -1962,6 +1974,17 @@ class QuerySkillServantLevels(CustomAction):
         attach = node.get("attach") or {}
         querier = SkillLevelQuerier(context.clone())
         report = querier.run_query(attach)
+        def _fmt_slot(v):
+            if v == "locked":
+                return "未解锁"
+            return "未核实" if v is None else str(v)
+
+        levels_text = "/".join(_fmt_slot(v) for v in report.actual_levels) if report.actual_levels else "未读取"
+        mfaalog.progress(
+            f"[技能查询] {report.servant_name or '未知'}({report.servant_id}) "
+            f"status={report.status} levels={levels_text} "
+            f"id_ok={report.identity_verified} lvl_ok={report.levels_verified}"
+        )
         mfaalog.info(
             f"[技能查询] status={report.status} id={report.servant_id} name={report.servant_name} "
             f"levels={report.actual_levels} states={report.slot_states} "

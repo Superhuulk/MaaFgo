@@ -1326,6 +1326,9 @@ class SkillSelectActionTests(unittest.TestCase):
         )
         self.assertIsNone(err_mode)
         by_case = {item["name"]: item for item in mode_opt["items"]}
+        self.assertEqual(tasks["技能升级"].get("option"), ["从者技能强化-目标模式"])
+        self.assertIn("从者技能强化模式", by_case["current"]["options"])
+        self.assertIn("从者技能强化模式", by_case["by_id_verify"]["options"])
         self.assertIn("by_id_query", by_case)
         self.assertEqual(by_case["by_id_query"]["options"], ["从者技能强化-目标从者ID"])
 
@@ -1484,7 +1487,10 @@ class SkillSelectActionTests(unittest.TestCase):
                 reselect_calls.append(entry)
                 return SimpleNamespace(
                     status=SimpleNamespace(succeeded=True),
-                    nodes=[SimpleNamespace(name="技能选人-返回选人列表完成", completed=True)],
+                    nodes=[
+                        SimpleNamespace(name="技能选人-返回选人列表执行", completed=True),
+                        SimpleNamespace(name="技能选人-返回选人列表完成", completed=True),
+                    ],
                 )
             return SimpleNamespace(
                 status=SimpleNamespace(succeeded=True),
@@ -1525,7 +1531,8 @@ class SkillSelectActionTests(unittest.TestCase):
             rep_fail = querier_fail.run_query({"servant_id": "2300100"})
         self.assertFalse(rep_fail.succeeded)
         self.assertEqual(rep_fail.status, "wrong_page")
-        self.assertEqual(rep_fail.reselect_clicks, 1)
+        # P3: execution click node never ran -> reselect_clicks must be 0, not 1.
+        self.assertEqual(rep_fail.reselect_clicks, 0)
         self.assertEqual(rep_fail.candidate_clicks, 0)
 
         # 4. Placeholder servant_id=0 rejected before any screenshot.
@@ -1533,6 +1540,38 @@ class SkillSelectActionTests(unittest.TestCase):
         self.assertFalse(rep_zero.succeeded)
         self.assertEqual(rep_zero.status, "invalid_target")
         self.assertEqual(rep_zero.screenshots, 0)
+
+        # 5. P2-2: slot 2 unreadable must still preserve slot 1 (8) and slot 3 (2), and emit 1 progress msg.
+        idx_l["i"] = 0
+        partial_texts = ["等级 8/10", "???", "等级 2/10"]
+        partial_k = {"k": 0}
+
+        def direct_ocr_partial(rec_type, param, img):
+            txt = partial_texts[partial_k["k"] % 3]
+            partial_k["k"] += 1
+            return _hit_result(txt)
+
+        ctx_list.run_recognition_direct.side_effect = direct_ocr_partial
+        querier_partial = sa.SkillLevelQuerier(ctx_list, controller=ctrl_l, catalog=self.catalog,
+                                               face_dir=str(self.face_dir), face_base_dir=str(self.face_dir))
+        with patch("skill_select_action.time.sleep"):
+            rep_partial = querier_partial.run_query({"servant_id": "2300100"})
+        self.assertFalse(rep_partial.succeeded)
+        self.assertEqual(rep_partial.status, "unverified_levels")
+        self.assertEqual(rep_partial.actual_levels, (8, None, 2))
+        self.assertEqual(rep_partial.slot_states, ("level", "unreadable", "level"))
+
+        # Verify QuerySkillServantLevels.run() emits exactly 1 mfaalog.progress() summary line.
+        action = sa.QuerySkillServantLevels()
+        ctx_act = MagicMock()
+        ctx_act.get_node_data.return_value = {"attach": {"servant_id": "2300100"}}
+        ctx_act.clone.return_value = ctx_list
+        with patch.object(sa.SkillLevelQuerier, "run_query", return_value=rep_partial), \
+                patch.object(sa.mfaalog, "progress") as mock_progress:
+            res = action.run(ctx_act, SimpleNamespace(node_name="技能等级查询-入口"))
+        self.assertFalse(res.success)
+        mock_progress.assert_called_once()
+        self.assertIn("levels=8/未核实/2", mock_progress.call_args[0][0])
 
     def test_coarse_to_fine_masked_matches_exact_full_res_on_real_portraits(self):
         base_dir = si.resolve_resource_subdir("base", "servant_face")
